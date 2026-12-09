@@ -366,13 +366,14 @@ pub fn new_ticket_form(projects: &[Project]) -> String {
     )
 }
 
-/// Setup state for the board's "Getting started" strip: what's still
-/// missing before agents can actually work (spec §4–§7 onboarding).
+/// Setup state for the board's "Getting started" strip: project/team
+/// onboarding still to do (spec §4–§7). A provider account is not listed
+/// here — without one the UI gates to /setup instead of showing the
+/// board at all.
 #[derive(Clone, Debug, Default)]
 pub struct BoardSetup {
     pub has_project: bool,
     pub has_team: bool,
-    pub has_router_account: bool,
 }
 
 fn getting_started(setup: &BoardSetup) -> String {
@@ -381,9 +382,6 @@ fn getting_started(setup: &BoardSetup) -> String {
         items.push_str(r##"<li><strong>Add a project.</strong> On the <a href="/projects">Projects page</a>, point the factory at a git clone. Adding a project sets up its team (Designer, Dev, QA, DevOps, HR agents — the PM is built in) and loads the repo's <code>.factory/profile.toml</code> when present.</li>"##);
     } else if !setup.has_team {
         items.push_str(r##"<li><strong>Set up your project team.</strong> On the <a href="/projects">Projects page</a>, choose “Set up project team” so the project has its Designer, Dev, QA, DevOps and HR agents.</li>"##);
-    }
-    if !setup.has_router_account {
-        items.push_str(r##"<li><strong>Add an LLM provider account.</strong> On the <a href="/router">Router page</a>, add an OpenAI-compatible endpoint and API key. Agents cannot run without one; keys stay on this host and never enter a container.</li>"##);
     }
     if items.is_empty() {
         return String::new();
@@ -823,6 +821,45 @@ pub fn router_page(
     page("Router", "/router", &router_main(accounts, by_account, by_model, totals))
 }
 
+/// First-run setup wizard (spec §7): a provider account is a hard
+/// prerequisite, so until one exists the UI gates here instead of
+/// showing the board. `error` re-renders the form with a banner after a
+/// failed add (the hidden `then=/` field makes the handler redirect to
+/// the board on success).
+pub fn setup_main(error: Option<&str>) -> String {
+    let banner = match error {
+        Some(e) if !e.trim().is_empty() => {
+            format!(r##"<p role="alert" class="error">{}</p>"##, esc(e))
+        }
+        _ => String::new(),
+    };
+    format!(
+        r##"<div id="setup-main">
+<h1>Connect a model provider to start</h1>
+{banner}
+<p>agent-factory's agents — PM, designer, dev, QA, DevOps, HR — run through the model router, so the factory needs at least one LLM provider account before the board opens. Add an OpenAI-compatible endpoint and API key below. The key is stored on this host only (write-only, never shown) and never enters a container or a model's context.</p>
+<section aria-labelledby="add-h"><h2 id="add-h">Add provider account</h2>
+<form hx-post="/ui/router/accounts" hx-target="#setup-main" hx-swap="outerHTML">
+<input type="hidden" name="then" value="/">
+<label for="acc-name">Account name</label>
+<input id="acc-name" name="name" type="text" required autocomplete="off">
+<label for="acc-endpoint">Endpoint (OpenAI-compatible base URL)</label>
+<input id="acc-endpoint" name="endpoint" type="url" required placeholder="https://openrouter.ai/api/v1" autocomplete="off">
+<label for="acc-key">API key (write-only; stored on the host, never displayed)</label>
+<input id="acc-key" name="api_key" type="password" required autocomplete="off">
+<label for="acc-models">Models (comma-separated)</label>
+<input id="acc-models" name="models" type="text" autocomplete="off">
+<button id="btn-add-account" class="primary" type="submit">Add account — open the board</button>
+</form></section>
+<p class="meta">Adding the account opens the board automatically. More accounts (fallbacks, free models) can be added any time on the <a href="/router">Router page</a>.</p>
+</div>"##
+    )
+}
+
+pub fn setup_page(error: Option<&str>) -> String {
+    page("Setup", "/setup", &setup_main(error))
+}
+
 /// Default team a project is expected to have (spec §5–§6): the PM is a
 /// host-side orchestrator service, so the per-project container roster is
 /// Designer, Dev ×2, QA, DevOps, HR.
@@ -942,7 +979,7 @@ mod tests {
         };
         let t = fixture_ticket();
         let infos = std::collections::HashMap::new();
-        let setup = BoardSetup { has_project: true, has_team: true, has_router_account: true };
+        let setup = BoardSetup { has_project: true, has_team: true };
         let pages = [
             board_page(&[project.clone()], &[t.clone()], &infos, &setup),
             ticket_page(&TicketPageData {
@@ -959,6 +996,7 @@ mod tests {
             agents_page(&[], &[], &[project.clone()]),
             router_page(&[], &[], &[], (0, 0, 0.0)),
             projects_page(&[project.clone()], &[]),
+            setup_page(None),
         ];
         for html in &pages {
             assert!(html.contains("<html lang=\"en\">"), "missing lang");
@@ -984,7 +1022,14 @@ mod tests {
         let b2 = board_page(&[], &[], &infos, &bare);
         assert!(b2.contains("Getting started"), "setup strip missing when nothing is configured");
         assert!(b2.contains("Add a project"), "setup strip must name the first step");
-        assert!(b2.contains("LLM provider account"), "setup strip must name the router step");
+        // Setup wizard: the blocking first-run gate (no provider, no board).
+        let su = setup_page(None);
+        assert!(su.contains("Connect a model provider to start"), "setup wizard headline missing");
+        assert!(su.contains("hx-post=\"/ui/router/accounts\""), "setup wizard must reuse the add-account form");
+        assert!(su.contains("name=\"then\""), "setup form must post back to the board after adding");
+        let su_err = setup_main(Some("endpoint unreachable"));
+        assert!(su_err.contains("role=\"alert\""), "setup error must render an alert banner");
+        assert!(su_err.contains("endpoint unreachable"), "setup error must show the message");
         // …and disappears once project + team + account exist.
         assert!(!board.contains("Getting started"), "setup strip must hide when configured");
 

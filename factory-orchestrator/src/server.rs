@@ -257,6 +257,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/agents", get(agents_page_ep))
         .route("/router", get(router_page_ep))
         .route("/projects", get(projects_page_ep))
+        .route("/setup", get(setup_page_ep))
         // UI form actions
         .route("/ui/tickets/create", post(ui_create_ticket))
         .route("/ui/tickets/{id}/answer", post(ui_answer))
@@ -284,10 +285,14 @@ pub fn build_app(state: AppState) -> Router {
         // Static (vendored, served locally — no runtime CDN)
         .route("/static/app.css", get(static_css))
         .route("/static/htmx.min.js", get(static_htmx))
+        // Setup gate (inner layer): page routes redirect to /setup until
+        // a usable provider account exists (spec §7).
+        .layer(axum::middleware::from_fn_with_state(state.clone(), require_provider))
         .with_state(state)
         // Localhost UI: never let the browser heuristically cache pages or
         // the stylesheet — a stale cached app.css kept the old wrapping
-        // board alive across redeploys.
+        // board alive across redeploys. (Outer layer: also wraps the
+        // gate's redirects.)
         .layer(axum::middleware::from_fn(no_cache))
 }
 
@@ -303,6 +308,46 @@ async fn no_cache(
         axum::http::HeaderValue::from_static("no-cache"),
     );
     res
+}
+
+/// True when at least one provider account is enabled with a key
+/// configured — the hard prerequisite for showing the UI (spec §7).
+fn has_usable_account(state: &AppState) -> bool {
+    state.pool.list_views().iter().any(|a| a.enabled && a.key_configured)
+}
+
+/// Page routes hidden until a provider account exists. APIs, /router
+/// (where accounts are managed) and /setup itself stay reachable, so
+/// CLI/MCP/tray keep working during setup.
+fn gated_path(path: &str) -> bool {
+    path == "/"
+        || path == "/partials/board"
+        || path == "/agents"
+        || path == "/projects"
+        || path.starts_with("/tickets/")
+}
+
+/// Setup gate: without a usable provider account, page loads redirect
+/// to the /setup wizard; HTMX partials get HX-Redirect instead (a 303
+/// would swap the wizard HTML into the board fragment).
+async fn require_provider(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path().to_string();
+    if gated_path(&path) && !has_usable_account(&state) {
+        if req.headers().contains_key("hx-request") {
+            let mut res = axum::response::Response::new(axum::body::Body::empty());
+            res.headers_mut().insert(
+                "HX-Redirect",
+                axum::http::HeaderValue::from_static("/setup"),
+            );
+            return res;
+        }
+        return axum::response::Redirect::to("/setup").into_response();
+    }
+    next.run(req).await
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
@@ -1752,6 +1797,17 @@ async fn ticket_page_data(state: &AppState, id: &str) -> Result<templates::Ticke
     })
 }
 
+/// First-run setup (spec §7): shown until a usable provider account
+/// exists; the gate middleware redirects board/agents/projects/ticket
+/// pages here. Once an account exists, /setup redirects to the board.
+async fn setup_page_ep(State(state): State<AppState>) -> axum::response::Response {
+    if has_usable_account(&state) {
+        axum::response::Redirect::to("/").into_response()
+    } else {
+        Html(templates::setup_page(None)).into_response()
+    }
+}
+
 async fn board_page_ep(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1769,7 +1825,6 @@ async fn board_page_ep(
     let setup = templates::BoardSetup {
         has_project: !projects.is_empty(),
         has_team,
-        has_router_account: state.pool.list_views().iter().any(|a| a.enabled && a.key_configured),
     };
     Ok(Html(templates::board_page(&projects, &tickets, &infos, &setup)))
 }
@@ -2055,18 +2110,46 @@ struct UiAddAccountForm {
     endpoint: String,
     api_key: String,
     models: Option<String>,
+    /// Setup wizard only: when "/" the first successful add redirects
+    /// to the board (HX-Redirect) and failures re-render the setup form
+    /// with a banner instead of the Router fragment/JSON error.
+    then: Option<String>,
 }
 
 async fn ui_add_account(
     State(state): State<AppState>,
     headers: HeaderMap,
     Form(form): Form<UiAddAccountForm>,
-) -> Result<Html<String>, ApiError> {
+) -> Result<(HeaderMap, Html<String>), ApiError> {
     require_human(&state, &headers)?;
+    let to_board = form.then.as_deref() == Some("/");
     let models: Vec<String> = form.models.as_deref().unwrap_or("")
         .split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
-    add_account_internal(&state, &form.name, &form.endpoint, &form.api_key, models)?;
-    Ok(router_main_html(&state).await)
+    match add_account_internal(&state, &form.name, &form.endpoint, &form.api_key, models) {
+        Ok(_) => {
+            let mut out = HeaderMap::new();
+            if to_board {
+                if let Ok(v) = "/".parse() {
+                    out.insert("HX-Redirect", v);
+                }
+            }
+            Ok((out, router_main_html(&state).await))
+        }
+        Err(e) => {
+            if to_board {
+                let msg = e
+                    .1
+                    .0
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("could not add the account — check the endpoint and key")
+                    .to_string();
+                Ok((HeaderMap::new(), Html(templates::setup_main(Some(&msg)))))
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 async fn ui_enable_account(
@@ -2286,6 +2369,71 @@ mod profile_file_tests {
         let created = ensure_project_team(&state, &p).unwrap();
         assert!(created.is_empty());
         assert_eq!(state.store.list_agents().unwrap().len(), 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ui_gates_to_setup_until_provider_account_exists() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!("factory-gate-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::state::Config {
+            bind: "127.0.0.1:4319".parse().unwrap(),
+            db_path: dir.join("factory.redb"),
+            keys_path: dir.join("router-keys.json"),
+            container_mode: crate::podman::ContainerMode::Local,
+            agent_bin: std::path::PathBuf::new(),
+            access_token: None,
+            concurrency: 1,
+        };
+        let state = crate::bootstrap(config).expect("bootstrap");
+        let app = build_app(state);
+
+        // No provider yet: board and the other pages redirect to /setup.
+        let res = app.clone().oneshot(Request::builder().uri("/").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(res.headers().get("location").unwrap(), "/setup");
+        for uri in ["/agents", "/projects", "/tickets/some-id"] {
+            let res = app.clone().oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::SEE_OTHER, "{uri} must redirect while gated");
+        }
+        // The setup wizard itself renders, and /router stays reachable.
+        let res = app.clone().oneshot(Request::builder().uri("/setup").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains("Connect a model provider to start"), "wizard headline missing");
+        let res = app.clone().oneshot(Request::builder().uri("/router").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        // HTMX partials get HX-Redirect instead of a 303.
+        let res = app.clone().oneshot(
+            Request::builder().uri("/partials/board").header("HX-Request", "true").body(Body::empty()).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.headers().get("hx-redirect").unwrap(), "/setup");
+
+        // Adding the first account from the wizard redirects to the board…
+        let form = "name=test&endpoint=https%3A%2F%2Fopenrouter.ai%2Fapi%2Fv1&api_key=sk-test&then=%2F";
+        let res = app.clone().oneshot(
+            Request::builder().method("POST").uri("/ui/router/accounts")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form)).unwrap(),
+        ).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get("hx-redirect").unwrap(), "/");
+
+        // …the board now renders, and /setup bounces back to it.
+        let res = app.clone().oneshot(Request::builder().uri("/").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains("New ticket"), "board must render after first account");
+        let res = app.clone().oneshot(Request::builder().uri("/setup").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        assert_eq!(res.headers().get("location").unwrap(), "/");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

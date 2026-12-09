@@ -272,6 +272,12 @@ bearer token when the orchestrator requires one.
 
 ### Adding provider accounts (Router page)
 
+On a fresh install the UI opens on a **setup wizard** (`/setup`) instead
+of the board: until at least one enabled account with a key exists, the
+board/agents/projects/ticket pages redirect there (the Router page and
+all APIs stay reachable). Adding the first account from the wizard
+opens the board automatically.
+
 Open the **Router** page, fill in name / endpoint (OpenAI-compatible base
 URL) / API key / models, and submit. Keys are write-only: they are stored
 in the host-only keys file, loaded into the in-memory pool, and never
