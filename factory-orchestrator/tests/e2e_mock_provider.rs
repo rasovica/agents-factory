@@ -250,10 +250,17 @@ async fn e2e_mock_provider_full_flow() {
         eprintln!("skipping e2e: git not on PATH");
         return;
     }
-    let Some(agent) = agent_bin() else {
+    let resolved_mode = factory_orchestrator::podman::ContainerMode::from_env().resolve().await;
+    let agent = agent_bin();
+    if agent.is_none()
+        && resolved_mode != factory_orchestrator::podman::ContainerMode::Podman
+    {
         eprintln!("skipping e2e: factory-agent binary not built (run cargo test --workspace)");
         return;
-    };
+    }
+    if resolved_mode == factory_orchestrator::podman::ContainerMode::Podman {
+        eprintln!("e2e: agents run in real Podman containers (base image provides factory-agent)");
+    }
     let repo = init_repo();
     let home = std::env::temp_dir().join(format!("factory-e2e-home-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&home).unwrap();
@@ -267,8 +274,12 @@ async fn e2e_mock_provider_full_flow() {
         bind: format!("127.0.0.1:{port}").parse().unwrap(),
         db_path: home.join("factory.redb"),
         keys_path: home.join("router-keys.json"),
-        container_mode: factory_orchestrator::podman::ContainerMode::Local,
-        agent_bin: agent,
+        // Honor FACTORY_CONTAINER_MODE: `podman` runs the full flow in real
+        // ephemeral containers (needs localhost/agent-factory-base:v1 built,
+        // see scripts/build-images.sh); unset/auto falls back to local
+        // subprocesses where Podman is absent.
+        container_mode: factory_orchestrator::podman::ContainerMode::from_env(),
+        agent_bin: agent.unwrap_or_default(),
         access_token: None,
         concurrency: 1,
     };

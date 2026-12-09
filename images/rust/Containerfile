@@ -1,0 +1,16 @@
+# agent-factory rust stack variant (spec §5), tagged
+# localhost/agent-factory-rust:v1. Requires the base image first:
+#   ./scripts/build-images.sh rust
+FROM docker.io/library/rust:1-slim AS rusttool
+
+FROM localhost/agent-factory-base:v1
+# C toolchain + OpenSSL headers so projects using cc/openssl-sys build crates.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev perl \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=rusttool /usr/local/cargo /usr/local/cargo
+COPY --from=rusttool /usr/local/rustup /usr/local/rustup
+ENV CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:$PATH
+RUN cargo --version && rustc --version

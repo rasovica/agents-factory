@@ -1,0 +1,14 @@
+# agent-factory python stack variant (spec §5), tagged
+# localhost/agent-factory-python:v1. Requires the base image first:
+#   ./scripts/build-images.sh python
+#
+# The base image is Debian trixie-based, whose python3 is 3.13 — install
+# from apt rather than copying the python:* image's /usr/local (its library
+# .so dependencies are renamed across Debian releases; apt resolves the
+# right ones for this base). pip is externally-managed (PEP 668): projects
+# should use python3-venv / pipx / uv inside their worktrees.
+FROM localhost/agent-factory-base:v1
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 python3-pip python3-venv \
+ && rm -rf /var/lib/apt/lists/* \
+ && python3 --version

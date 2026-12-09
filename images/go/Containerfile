@@ -1,0 +1,14 @@
+# agent-factory go stack variant (spec §5), tagged
+# localhost/agent-factory-go:v1. Requires the base image first:
+#   ./scripts/build-images.sh go
+FROM docker.io/library/golang:1.23-bookworm AS gotool
+
+FROM localhost/agent-factory-base:v1
+# gcc/libc headers for cgo-enabled builds.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gcc libc6-dev \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=gotool /usr/local/go /usr/local/go
+ENV PATH=/usr/local/go/bin:$PATH \
+    GOPATH=/root/go
+RUN go version

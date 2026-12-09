@@ -4,10 +4,11 @@ Open-source software factory: a Rust orchestrator + free-model router that runs
 LLM dev agents in ephemeral Podman containers, coordinated through an
 agent-first localhost kanban board.
 
-**Status: build spec.** This README is the complete one-shot build specification
-produced by grilling the design. The implementing LLM builds the whole system
-below in v1 — no phased deferrals except GitHub Issues import/sync, which is
-explicitly out of scope for v1.
+**Status: v1 implemented.** Sections 1–11 below are the original build
+specification (produced by grilling the design) that this implementation was
+built against — no phased deferrals except GitHub Issues import/sync, which
+is explicitly out of scope for v1. The Appendix documents how to run it,
+including building the agent container images.
 
 Dual-licensed under MIT OR Apache-2.0 (see `LICENSE-MIT` / `LICENSE-APACHE`).
 
@@ -193,11 +194,28 @@ cannot move Dev cards, QA cannot edit code, etc.).
 ### Prerequisites
 
 - **WSL2 + rootless Podman** on the host (Linux/WSL2 recommended):
-  install Podman rootless inside WSL2 and build the base agent image
-  (`localhost/agent-factory-base:v1`, entrypoint `factory-agent`).
+  install Podman rootless inside WSL2, then build the agent images once:
+
+  ```sh
+  ./scripts/build-images.sh          # base + node/python/rust/go variants
+  ./scripts/build-images.sh base     # just localhost/agent-factory-base:v1
+  ```
+
+  Images live in `images/<stack>/Containerfile` and are tagged
+  `localhost/agent-factory-<stack>:v1` (stack variants layer on the base
+  image, which contains the `factory-agent` binary, git, and common tools).
   Agents run as ephemeral containers — one per role-run — with only the
   ticket worktree bind-mounted at `/work`. No host config, sockets, or
   provider keys ever enter a container.
+- **Container networking:** the kanban/router API is loopback-only (§10) and
+  rootless bridge/pasta networking cannot reach a loopback-bound service, so
+  agent containers run with `--network host` by default: inside the
+  container, `127.0.0.1:<port>` is the host kanban/router. Tradeoff:
+  container processes share the host network namespace (they can reach
+  other localhost services); they remain rootless, CPU/mem-capped, with no
+  host mounts or sockets. Override with `FACTORY_CONTAINER_NETWORK`
+  (empty = Podman default network, but then agents cannot reach a
+  loopback-only API).
 - Without Podman (dev only): set `FACTORY_CONTAINER_MODE=local` to spawn
   `factory-agent` as a plain subprocess. The factory still binds
   `127.0.0.1` and still owns all provider keys.
@@ -243,5 +261,6 @@ from the profile's size class (S/M/L). Set `FACTORY_AGENT_BIN` if the
 | `FACTORY_DB` / `FACTORY_ROUTER_KEYS` | explicit db / keys-file paths |
 | `FACTORY_ACCESS_TOKEN` | required for non-loopback binds / remote UI access |
 | `FACTORY_CONTAINER_MODE` | `auto` \| `podman` \| `local` |
+| `FACTORY_CONTAINER_NETWORK` | container network (default `host`; empty = Podman default) |
 | `FACTORY_AGENT_BIN` | path to the agent binary (local mode) |
 | `FACTORY_API` | base URL for `factory ticket …` / `factory mcp` |

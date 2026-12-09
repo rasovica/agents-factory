@@ -1,0 +1,8 @@
+# Podman build context exclusions (repo root = build context for
+# images/*/Containerfile). Keep the Windows target/ dir and VCS out of
+# image builds.
+.git
+target
+.factory-data
+**/node_modules
+*.log

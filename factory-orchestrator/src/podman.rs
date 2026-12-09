@@ -10,6 +10,17 @@
 //! When Podman is absent the orchestrator fails gracefully: in `podman`
 //! mode it reports a clear error on the ticket; in `auto`/`local` mode it
 //! runs the same agent binary as a local subprocess (dev/testing).
+//!
+//! Networking: the kanban/router API is loopback-only on the host (spec
+//! §10) and rootless bridge/pasta networking cannot reach a loopback-bound
+//! service (verified in WSL2: `host.containers.internal` connections are
+//! refused), so containers default to `--network host` — inside the
+//! container `127.0.0.1:<port>` *is* the host kanban/router. Tradeoff:
+//! container processes share the host network namespace and can reach
+//! other localhost services; they remain rootless, CPU/mem-capped, with
+//! no host mounts, sockets, or keys. Override with
+//! `FACTORY_CONTAINER_NETWORK` (empty string = Podman default network;
+//! agents then cannot reach a loopback-only API).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -108,7 +119,15 @@ async fn spawn_podman(spec: &AgentSpawn) -> Result<Child, String> {
         "512m",
         "--pids-limit",
         "256",
+        "--workdir",
+        "/work",
     ]);
+    // Host networking by default so the agent can reach the loopback-only
+    // kanban/router API (see module docs). Empty = Podman default network.
+    let network = std::env::var("FACTORY_CONTAINER_NETWORK").unwrap_or_else(|_| "host".to_string());
+    if !network.trim().is_empty() {
+        cmd.arg(format!("--network={}", network.trim()));
+    }
     // Worktree bind mount (host path -> /work). No host config, no sockets.
     cmd.arg(format!(
         "--mount=type=bind,src={},dst=/work",

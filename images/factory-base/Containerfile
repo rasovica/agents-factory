@@ -1,0 +1,36 @@
+# agent-factory base agent image (spec §5): `factory-agent` binary + git and
+# common tools. Built once, tagged localhost/agent-factory-base:v1.
+# Build context is the repo root (see scripts/build-images.sh).
+#
+#   podman build -t localhost/agent-factory-base:v1 -f images/factory-base/Containerfile .
+#
+# The orchestrator runs this image with the ticket worktree bind-mounted at
+# /work and `factory-agent` as the command (podman.rs). No host config,
+# sockets, or provider keys are ever in the image or mounted into it.
+
+FROM docker.io/library/rust:1-slim AS builder
+# reqwest's native-tls/openssl-sys needs headers + a C compiler at build time.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev perl \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+# Cache mounts persist cargo registry + target dir across rebuilds; the
+# binary is copied out of the mounted target dir so it lands in the layer.
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release -p factory-agent \
+ && cp /src/target/release/factory-agent /factory-agent-out \
+ && strip /factory-agent-out
+
+FROM docker.io/library/debian:trixie-slim
+# factory-agent links OpenSSL (native-tls); libssl3t64 arrives via curl's
+# dependencies. bash/sh + git are used by the agent's allowlisted
+# test/lint/git tool calls. (Builder is rust:*-slim = trixie-based, so the
+# runtime glibc is never older than the builder's.)
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends bash ca-certificates curl git ripgrep \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /factory-agent-out /usr/local/bin/factory-agent
+WORKDIR /work
+CMD ["factory-agent"]

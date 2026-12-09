@@ -1,0 +1,16 @@
+# agent-factory node stack variant (spec §5), tagged
+# localhost/agent-factory-node:v1. Requires the base image to exist first:
+#   ./scripts/build-images.sh node
+FROM docker.io/library/node:22-bookworm-slim AS nodetool
+
+FROM localhost/agent-factory-base:v1
+# The official node binary links libstdc++ (not present in debian-slim).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libstdc++6 \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=nodetool /usr/local/bin/node /usr/local/bin/node
+COPY --from=nodetool /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+ && ln -sf ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+ && ln -sf ../lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack \
+ && node --version && npm --version

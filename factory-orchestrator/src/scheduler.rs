@@ -184,12 +184,21 @@ async fn run_subrun(
     };
 
     let prompt_override = state.store.active_prompt(&role).ok().flatten().unwrap_or_default();
+    // In Podman mode the worktree is bind-mounted at /work inside the
+    // container (podman.rs sets --workdir /work); the agent must use the
+    // container-visible path — the host path does not exist in there.
+    let resolved_mode = state.config.container_mode.clone().resolve().await;
+    let agent_worktree = if resolved_mode == podman::ContainerMode::Podman {
+        "/work".to_string()
+    } else {
+        worktree.display().to_string()
+    };
     let mut env = HashMap::new();
     env.insert("FACTORY_ROLE".into(), role.as_str().to_string());
     env.insert("FACTORY_TICKET_ID".into(), ticket.id.clone());
     env.insert("FACTORY_RUN_ID".into(), run_id.clone());
     env.insert("FACTORY_RUN_TOKEN".into(), plain_token);
-    env.insert("FACTORY_WORKTREE".into(), worktree.display().to_string());
+    env.insert("FACTORY_WORKTREE".into(), agent_worktree.clone());
     env.insert("FACTORY_API_URL".into(), format!("http://{}", state.config.bind));
     env.insert("FACTORY_MAX_STEPS".into(), budget.default_steps.to_string());
     if !human_note.trim().is_empty() {
@@ -209,7 +218,8 @@ async fn run_subrun(
 
     let image = project
         .as_ref()
-        .map(|p| p.profile.image.clone())
+        .map(|p| p.profile.image.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "localhost/agent-factory-base:v1".to_string());
     let spec = AgentSpawn {
         image,
@@ -224,7 +234,7 @@ async fn run_subrun(
             "--run-id".into(),
             run_id.clone(),
             "--worktree".into(),
-            worktree.display().to_string(),
+            agent_worktree.clone(),
             "--api".into(),
             format!("http://{}", state.config.bind),
             "--token".into(),
