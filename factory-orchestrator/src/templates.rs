@@ -82,7 +82,15 @@ progress{width:100%;height:1.25rem}
 ol.history li{margin:.35rem 0}
 pre{background:#fff;border:2px solid var(--line);border-radius:.375rem;padding:.75rem;overflow:auto}
 dialog{border:2px solid var(--line);border-radius:.5rem;padding:1.25rem;width:min(34rem,calc(100vw - 2rem));max-height:calc(100vh - 4rem);overflow-y:auto}
+dialog:not([open]){display:none!important}
 dialog::backdrop{background:rgba(17,24,39,.55)}
+.chat{display:flex;flex-direction:column;gap:.75rem;margin:1rem 0;max-width:48rem}
+.bb{border:2px solid var(--line);border-radius:.5rem;padding:.75rem 1rem;background:#fff}
+.bb-pm{background:#eef1f5;align-self:flex-start;width:100%}
+.bb-you{border-color:var(--accent);align-self:flex-end;width:fit-content;max-width:90%}
+.bb-who{font-weight:700;font-size:.85rem;margin:0 0 .25rem}
+.bb p{margin:.25rem 0}
+a.btn-primary{display:inline-flex;align-items:center;background:var(--accent);border:2px solid var(--accent);color:#fff;text-decoration:none;font-weight:600;min-height:2.5rem;padding:.5rem 1rem;border-radius:.375rem}
 dialog h2{margin-top:0}
 @media (max-width:40rem){main{padding:.75rem}}
 "##;
@@ -118,16 +126,8 @@ pub const PAGE_JS: &str = r##"
       }catch(e){}
     };
   }catch(e){}
-  // New-ticket dialog (Jira-style Create): toolbar button opens a modal;
-  // Esc / Cancel / backdrop-click close it (native dialog behaviour).
-  var dlg=document.getElementById('nt-dialog');
-  var openBtn=document.getElementById('btn-new-ticket');
-  if(openBtn&&dlg&&dlg.showModal){
-    openBtn.addEventListener('click',function(){ dlg.showModal(); var t=document.getElementById('nt-title'); if(t) t.focus(); });
-    var cancel=document.getElementById('nt-cancel');
-    if(cancel) cancel.addEventListener('click',function(){ dlg.close(); });
-    dlg.addEventListener('click',function(e){ if(e.target===dlg) dlg.close(); });
-  }
+  // Ticket intake lives on the PM chat page now (grill-before-create);
+  // the board toolbar links there — no dialog wiring on this page.
 })();
 "##;
 
@@ -153,7 +153,7 @@ pub fn page(title: &str, current: &str, body: &str) -> String {
   <div class="bar">
     <a class="brand" href="/">agent-factory</a>
     <nav class="primary" aria-label="Primary">
-      {}{}{}{}
+      {}{}{}{}{}
     </nav>
   </div>
 </header>
@@ -166,6 +166,7 @@ pub fn page(title: &str, current: &str, body: &str) -> String {
 </body>
 </html>"##,
         esc(title),
+        nav_link("/pm", "PM chat", current),
         nav_link("/", "Board", current),
         nav_link("/agents", "Agents", current),
         nav_link("/router", "Router", current),
@@ -314,7 +315,10 @@ fn empty_column_hint(id: &str) -> &'static str {
 }
 
 pub fn board_partial(tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>) -> String {
-    let mut html = String::from(r##"<div id="board" class="board" hx-get="/partials/board" hx-trigger="refresh, every 15s">"##);
+    // outerHTML swap: the response re-renders the whole #board element.
+    // (The default innerHTML swap nest a fresh #board inside the old one
+    // on every refresh — a squeezed duplicate board box.)
+    let mut html = String::from(r##"<div id="board" class="board" hx-get="/partials/board" hx-trigger="refresh, every 15s" hx-swap="outerHTML">"##);
     for (name, id, items) in board_columns(tickets) {
         html.push_str(&format!(
             r##"<section class="column" aria-labelledby="col-{id}"><h2 id="col-{id}">{name} <span class="chip">{count}</span></h2>"##,
@@ -347,44 +351,9 @@ fn radio_group(name: &str, legend: &str, options: &[(&str, &str)], checked: &str
     s
 }
 
-pub fn new_ticket_form(projects: &[Project]) -> String {
-    if projects.is_empty() {
-        return r##"<dialog id="nt-dialog" aria-labelledby="nt-h">
-<h2 id="nt-h">New ticket</h2>
-<p>Tickets belong to a project. <a href="/projects">Add a project first</a> — pointing the factory at a git clone also sets up its agent team (Designer, Dev, QA, DevOps, HR; the PM is built in) and loads its <code>.factory/profile.toml</code> if it has one.</p>
-<div class="actions"><button type="button" id="nt-cancel">Close</button></div>
-</dialog>"##
-            .to_string();
-    }
-    let mut project_options = String::new();
-    for p in projects {
-        project_options.push_str(&format!(r##"<option value="{}">{}</option>"##, esc(&p.id), esc(&p.name)));
-    }
-    format!(
-        r##"<dialog id="nt-dialog" aria-labelledby="nt-h">
-<h2 id="nt-h">New ticket — the PM takes it from here</h2>
-<p class="meta">Give the PM a title and a rough description. Creating the ticket opens it right away: the PM then <strong>grills you</strong> with a few frontier questions (recommended answers pre-filled) to turn it into a testable ticket with acceptance criteria. When the PM's checklist is met you hand off, approve any design, and the ticket becomes Ready — agents then pick it up automatically. Pre-fill anything you already know below; everything else can stay blank for the grilling.</p>
-<div id="nt-msg"></div>
-<form id="ticket-create-form" hx-post="/ui/tickets/create" hx-target="#nt-msg" hx-swap="innerHTML">
-<label for="nt-title">Title — what should change?</label>
-<input id="nt-title" name="title" type="text" required autocomplete="off">
-<label for="nt-project">Project</label>
-<select id="nt-project" name="project_id" required>{project_options}</select>
-<label for="nt-description">Description — rough is fine, the PM will sharpen it</label>
-<textarea id="nt-description" name="description" rows="3"></textarea>
-{size}{prio}
-<label for="nt-criteria">Acceptance criteria (optional — or draft them with the PM, one per line)</label>
-<textarea id="nt-criteria" name="criteria" rows="3"></textarea>
-<label for="nt-constraints">Constraints (optional)</label>
-<input id="nt-constraints" name="constraints" type="text">
-<div class="actions"><button class="primary" id="nt-submit" type="submit">Create ticket — then answer the PM</button><button type="button" id="nt-cancel">Cancel</button></div>
-</form>
-</dialog>"##,
-        project_options = project_options,
-        size = radio_group("size", "Size", &[("S", "Small (S)"), ("M", "Medium (M)"), ("L", "Large (L)")], "M"),
-        prio = radio_group("priority", "Priority", &[("Low", "Low"), ("Normal", "Normal"), ("High", "High"), ("Urgent", "Urgent")], "Normal"),
-    )
-}
+// (Ticket intake used to be a board dialog that created the ticket
+// first and grilled after. Intake now lives on the PM chat page below:
+// grill-before-create, against an in-memory draft.)
 
 /// Setup state for the board's "Getting started" strip: project/team
 /// onboarding still to do (spec §4–§7). A provider account is not listed
@@ -407,7 +376,7 @@ fn getting_started(setup: &BoardSetup) -> String {
         return String::new();
     }
     let tail = if setup.has_project {
-        r##"<p class="meta">Then use <strong>+ New ticket</strong> above: the PM grills you on it, you approve it (and any design), it becomes Ready, and agents take it from there.</p>"##
+        r##"<p class="meta">Then use <strong>+ New ticket</strong> above: the PM chat (first tab) grills you <strong>before</strong> the ticket is created, you approve it (and any design), it becomes Ready, and agents take it from there.</p>"##
     } else {
         ""
     };
@@ -416,14 +385,166 @@ fn getting_started(setup: &BoardSetup) -> String {
     )
 }
 
-pub fn board_page(projects: &[Project], tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>, setup: &BoardSetup) -> String {
+pub fn board_page(tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>, setup: &BoardSetup) -> String {
     let body = format!(
-        "<div class=\"board-wrap\"><div class=\"board-toolbar\"><h1>Board</h1><button class=\"primary\" id=\"btn-new-ticket\" type=\"button\">+ New ticket</button></div>{setup}{board}{form}</div>",
+        "<div class=\"board-wrap\"><div class=\"board-toolbar\"><h1>Board</h1><a class=\"btn-primary\" href=\"/pm\">+ New ticket — talk to the PM</a></div>{setup}{board}</div>",
         setup = getting_started(setup),
         board = board_partial(tickets, infos),
-        form = new_ticket_form(projects),
     );
     page("Board", "/", &body)
+}
+
+/// PM-chat grill-before-create (first tab): the human talks to the PM
+/// here; questions are answered against an in-memory draft and the
+/// ticket is only persisted — and only then appears on the Board —
+/// once the PM checklist is met (or the PM approves a skip case).
+#[derive(Clone, Debug, Default)]
+pub struct PmChatData {
+    pub error: Option<String>,
+    pub projects: Vec<Project>,
+    /// In-progress drafts awaiting answers: (draft id, ticket title).
+    pub drafts: Vec<(String, String)>,
+    pub draft: Option<PmDraftView>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PmDraftView {
+    pub id: String,
+    pub ticket: Ticket,
+    pub project_name: String,
+    pub history: Vec<crate::state::ChatTurn>,
+    pub next_question: Option<QuestionView>,
+}
+
+pub fn pm_chat_page(data: &PmChatData) -> String {
+    page("PM chat", "/pm", &pm_chat_main(data))
+}
+
+pub fn pm_chat_main(data: &PmChatData) -> String {
+    let banner = match &data.error {
+        Some(e) if !e.trim().is_empty() => {
+            format!(r##"<p role="alert" class="error">{}</p>"##, esc(e))
+        }
+        _ => String::new(),
+    };
+    let body = match &data.draft {
+        None => pm_start_html(data),
+        Some(d) => pm_draft_html(d),
+    };
+    format!(r##"<div id="pm-main"><h1>PM chat</h1>{banner}{body}</div>"##)
+}
+
+fn pm_start_html(data: &PmChatData) -> String {
+    let mut s = String::from(
+        r##"<p>New tickets start here: the PM grills you into a testable ticket <strong>before</strong> anything is created. Give it a title and whatever you already know — the PM then asks its frontier questions with recommended answers pre-filled (edit or accept them). When its checklist is met you create the ticket, and it appears on the <a href="/">Board</a> tab.</p>"##,
+    );
+    if !data.drafts.is_empty() {
+        s.push_str(r##"<section aria-labelledby="pm-resume-h"><h2 id="pm-resume-h">Grills in progress</h2><ul>"##);
+        for (id, title) in &data.drafts {
+            s.push_str(&format!(r##"<li><a href="/pm?draft={id}">{}</a></li>"##, esc(title)));
+        }
+        s.push_str("</ul></section>");
+    }
+    if data.projects.is_empty() {
+        s.push_str(r##"<p>Tickets belong to a project. <a href="/projects">Add a project first</a> — pointing the factory at a git clone also sets up its agent team (Designer, Dev, QA, DevOps, HR; the PM is built in) and loads its <code>.factory/profile.toml</code> if it has one.</p>"##);
+        return s;
+    }
+    let mut opts = String::new();
+    for p in &data.projects {
+        opts.push_str(&format!(r##"<option value="{}">{}</option>"##, esc(&p.id), esc(&p.name)));
+    }
+    s.push_str(&format!(
+        r##"<form hx-post="/ui/pm-chat/start" hx-target="#pm-main" hx-swap="outerHTML">
+<label for="pm-title">Title — what should change?</label>
+<input id="pm-title" name="title" type="text" required autocomplete="off">
+<label for="pm-project">Project</label>
+<select id="pm-project" name="project_id" required>{opts}</select>
+<label for="pm-description">Description — rough is fine, the PM will sharpen it (optional)</label>
+<textarea id="pm-description" name="description" rows="3"></textarea>
+{size}{prio}
+<label for="pm-criteria">Acceptance criteria (optional — or draft them with the PM, one per line)</label>
+<textarea id="pm-criteria" name="criteria" rows="3"></textarea>
+<label for="pm-constraints">Constraints (optional)</label>
+<input id="pm-constraints" name="constraints" type="text">
+<div class="actions"><button class="primary" id="btn-pm-start" type="submit">Start grilling</button></div>
+</form>"##,
+        opts = opts,
+        size = radio_group("size", "Size", &[("S", "Small (S)"), ("M", "Medium (M)"), ("L", "Large (L)")], "M"),
+        prio = radio_group("priority", "Priority", &[("Low", "Low"), ("Normal", "Normal"), ("High", "High"), ("Urgent", "Urgent")], "Normal"),
+    ));
+    s
+}
+
+fn pm_draft_html(d: &PmDraftView) -> String {
+    let t = &d.ticket;
+    let mut s = format!(
+        r##"<section class="card" aria-labelledby="pm-sum-h"><h2 id="pm-sum-h">{title}</h2>
+<p><span class="chip">Project: {proj}</span> <span class="chip">Size {size}</span> <span class="chip">{prio}</span></p>"##,
+        title = esc(&t.title),
+        proj = esc(&d.project_name),
+        size = size_label(&t.size),
+        prio = priority_label(&t.priority),
+    );
+    if t.acceptance_criteria.is_empty() {
+        s.push_str(r##"<p class="meta">Acceptance criteria: none yet — the PM will ask.</p>"##);
+    } else {
+        s.push_str(r##"<p class="meta">Acceptance criteria so far:</p><ol>"##);
+        for c in &t.acceptance_criteria {
+            s.push_str(&format!("<li>{}</li>", esc(c)));
+        }
+        s.push_str("</ol>");
+    }
+    let ready = t.can_handoff();
+    if ready {
+        s.push_str(r##"<p><span class="chip chip-done"><span aria-hidden="true">✓</span> PM checklist met — ready to create</span></p>"##);
+    } else {
+        s.push_str(r##"<p><span class="chip"><span aria-hidden="true">○</span> PM checklist not met yet — keep answering</span></p>"##);
+    }
+    s.push_str("</section>");
+    s.push_str(r##"<div class="chat" role="log" aria-label="Grilling conversation with the PM">"##);
+    for turn in &d.history {
+        match turn {
+            crate::state::ChatTurn::Pm(text) => {
+                s.push_str(&format!(r##"<div class="bb bb-pm"><p class="bb-who">PM</p><p>{}</p></div>"##, esc(text)));
+            }
+            crate::state::ChatTurn::You(text) => {
+                s.push_str(&format!(r##"<div class="bb bb-you"><p class="bb-who">You</p><p>{}</p></div>"##, esc(text)));
+            }
+        }
+    }
+    if let Some(q) = &d.next_question {
+        s.push_str(&format!(
+            r##"<div class="bb bb-pm"><p class="bb-who">PM</p><p>{qtext}</p></div>
+<form hx-post="/ui/pm-chat/{id}/answer" hx-target="#pm-main" hx-swap="outerHTML">
+<label for="pm-answer">Your answer (recommended pre-filled — edit or accept)</label>
+<textarea id="pm-answer" name="answer" rows="3">{rec}</textarea>
+<input type="hidden" name="question_id" value="{qid}">
+<div class="actions"><button class="primary" id="btn-pm-answer" type="submit">Send answer</button></div>
+</form>"##,
+            id = d.id,
+            qid = esc(&q.id),
+            qtext = esc(&q.text),
+            rec = esc(&q.recommended),
+        ));
+    }
+    s.push_str("</div>");
+    if ready {
+        s.push_str(&format!(
+            r##"<div class="actions"><form hx-post="/ui/pm-chat/{id}/create" hx-target="#pm-main" hx-swap="outerHTML"><button class="primary" id="btn-pm-create" type="submit">Create ticket</button></form></div>
+<p class="meta">Creating lands you on the ticket page (design approval next, if any). The ticket then appears on the Board tab.</p>"##,
+            id = d.id
+        ));
+    }
+    s.push_str(&format!(
+        r##"<form hx-post="/ui/pm-chat/{id}/skip" hx-target="#pm-main" hx-swap="outerHTML">
+<label for="pm-case">Think this ticket is detailed enough already? Make your case — the PM decides whether it can be created with missing detail (waived items are recorded on the ticket)</label>
+<input id="pm-case" name="reason" type="text">
+<div class="actions"><button id="btn-pm-ask-skip" type="submit">Ask the PM to create it anyway</button></div>
+</form>
+<form hx-post="/ui/pm-chat/{id}/discard" hx-target="#pm-main" hx-swap="outerHTML"><div class="actions"><button id="btn-pm-discard" class="danger" type="submit">Discard draft</button></div></form>"##,
+        id = d.id
+    ));
+    s
 }
 
 pub fn projects_options(projects: &[Project]) -> String {
@@ -433,6 +554,7 @@ pub fn projects_options(projects: &[Project]) -> String {
         .collect()
 }
 
+#[derive(Clone, Debug, Default)]
 pub struct QuestionView {
     pub id: String,
     pub text: String,
@@ -517,7 +639,7 @@ fn grilling_section(d: &TicketPageData) -> String {
         return String::new();
     }
     let mut s = format!(
-        r##"<section aria-labelledby="grill-h"><h2 id="grill-h">PM grilling — the PM needs your answers</h2><p class="meta">The project manager works host-side and turns your rough ticket into a testable one before any agent touches code. Answer in order; recommended answers are pre-filled — edit or accept them. The ticket can move on when the checklist is met (testable criteria, project, size and constraints set). You may also override-skip for a trivial ticket.</p>"##
+        r##"<section aria-labelledby="grill-h"><h2 id="grill-h">PM grilling — the PM needs your answers</h2><p class="meta">The project manager works host-side and turns your rough ticket into a testable one before any agent touches code. Answer in order; recommended answers are pre-filled — edit or accept them. The ticket can move on when the checklist is met (testable criteria, project, size and constraints set). If you believe the ticket is detailed enough already, make your case below — the PM decides whether grilling can be skipped, and records any waived checklist items on the ticket.</p>"##
     );
     for q in &d.questions {
         s.push_str(&format!(
@@ -543,9 +665,9 @@ fn grilling_section(d: &TicketPageData) -> String {
     }
     s.push_str(&format!(
         r##"<form hx-post="/ui/tickets/{tid}/override-skip" hx-target="#ticket-main" hx-swap="outerHTML">
-<label for="skip-reason">Override-skip reason (trivial tickets only, recorded)</label>
-<input id="skip-reason" name="reason" type="text" required>
-<button id="btn-override-skip" type="submit">Override-skip grilling</button>
+<label for="skip-reason">Make your case to the PM (the PM decides; approved skips are recorded)</label>
+<input id="skip-reason" name="reason" type="text">
+<button id="btn-override-skip" type="submit">Ask the PM to skip grilling</button>
 </form>"##,
         tid = t.id
     ));
@@ -1001,7 +1123,8 @@ mod tests {
         let infos = std::collections::HashMap::new();
         let setup = BoardSetup { has_project: true, has_team: true };
         let pages = [
-            board_page(&[project.clone()], &[t.clone()], &infos, &setup),
+            board_page(&[t.clone()], &infos, &setup),
+            pm_chat_page(&PmChatData { projects: vec![project.clone()], ..Default::default() }),
             ticket_page(&TicketPageData {
                 ticket: t,
                 design_summary: String::new(), design_decisions: Vec::new(),
@@ -1025,22 +1148,50 @@ mod tests {
             assert!(html.contains("aria-live=\"polite\""), "missing live region");
             assert!(!html.contains("onclick"), "no inline click handlers");
         }
-        let board = board_page(&[project.clone()], &[], &infos, &setup);
-        assert!(board.contains("<button"), "missing real buttons");
-        assert!(board.contains("for=\"nt-title\""), "board form inputs must be labelled");
-        // Intake form explains the PM flow instead of dumping a bare form.
-        assert!(board.contains("PM takes it from here"), "intake must explain the PM grill flow");
-        assert!(board.contains("answer the PM"), "intake submit must point at the grilling");
-        // Jira-style board chrome: toolbar Create button + dialog intake
-        // (no form dumped under the board), full-height scrolling columns.
-        assert!(board.contains("id=\"btn-new-ticket\""), "toolbar New-ticket button missing");
-        assert!(board.contains("<dialog id=\"nt-dialog\""), "intake must live in a dialog, not under the board");
-        assert!(board.contains("hx-target=\"#nt-msg\""), "intake errors must land inside the dialog");
+        let board = board_page(&[], &infos, &setup);
+        // Intake lives on the PM chat tab (grill-before-create): the
+        // board toolbar links there; no dialog rides on the board.
+        assert!(board.contains("href=\"/pm\""), "toolbar must link to the PM chat tab");
+        assert!(board.contains("talk to the PM"), "toolbar link must name the PM chat");
+        assert!(!board.contains("nt-dialog"), "board must not carry the intake dialog");
+        assert!(CSS.contains("dialog:not([open])"), "closed dialogs must never paint");
+        assert!(!PAGE_JS.contains("showModal"), "board must not wire dialog opening");
         assert!(CSS.contains(".board-wrap"), "board wrap layout missing");
         assert!(CSS.contains("overflow-y:auto"), "columns must scroll internally");
         assert!(CSS.contains("position:sticky"), "column headers must stick while scrolling");
-        assert!(CSS.contains("dialog::backdrop"), "dialog backdrop styling missing");
-        assert!(PAGE_JS.contains("showModal"), "dialog open wiring missing");
+        assert!(board.contains("hx-swap=\"outerHTML\""), "board refresh must replace (outerHTML), never nest a duplicate board");
+        // PM chat start: labelled inputs; the PM explains grill-first.
+        let pm_start = pm_chat_main(&PmChatData { projects: vec![project.clone()], ..Default::default() });
+        assert!(pm_start.contains("for=\"pm-title\""), "pm start title must be labelled");
+        assert!(pm_start.contains("for=\"pm-project\""), "pm project select must be labelled");
+        assert!(pm_start.contains("Start grilling"), "pm start must hand off to the PM");
+        assert!(pm_start.contains("before</strong> anything is created"), "pm start must explain grill-before-create");
+        // PM chat draft: summary card, chat bubbles, next question,
+        // ask-the-PM skip and discard affordances.
+        let pm_draft = pm_chat_main(&PmChatData {
+            projects: vec![project.clone()],
+            draft: Some(PmDraftView {
+                id: "draft-1".into(),
+                ticket: fixture_ticket(),
+                project_name: "proj".into(),
+                history: vec![
+                    crate::state::ChatTurn::Pm("What must not change (constraints)?".into()),
+                    crate::state::ChatTurn::You("Nothing critical".into()),
+                ],
+                next_question: Some(QuestionView {
+                    id: "q-nongoals".into(),
+                    text: "What is explicitly out of scope?".into(),
+                    recommended: "No unrelated refactors.".into(),
+                    field: "nongoals".into(),
+                }),
+            }),
+            ..Default::default()
+        });
+        assert!(pm_draft.contains("Send answer"), "draft chat must ask the next PM question");
+        assert!(pm_draft.contains("Ask the PM to create it anyway"), "draft chat must let the human ask the PM for a skip");
+        assert!(pm_draft.contains("the PM decides"), "skip ask must name the PM as decision-maker, never a human bypass");
+        assert!(pm_draft.contains("Discard draft"), "draft chat must offer discard");
+        assert!(pm_draft.contains("Grilling conversation"), "draft chat log must be labelled");
 
         // Board CSS: exactly five columns in a row — never auto-fit wrapping
         // (Done used to wrap underneath on narrower viewports).
@@ -1049,7 +1200,7 @@ mod tests {
 
         // Getting-started strip appears while setup is incomplete.
         let bare = BoardSetup::default();
-        let b2 = board_page(&[], &[], &infos, &bare);
+        let b2 = board_page(&[], &infos, &bare);
         assert!(b2.contains("Getting started"), "setup strip missing when nothing is configured");
         assert!(b2.contains("Add a project"), "setup strip must name the first step");
         // Setup wizard: the blocking first-run gate (no provider, no board).

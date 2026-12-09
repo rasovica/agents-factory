@@ -11,7 +11,7 @@ use std::sync::Arc;
 use factory_router::{Ledger, Pool, PoolAccount, Router};
 use tokio::sync::{broadcast, Mutex};
 
-use factory_domain::AgentRole;
+use factory_domain::{AgentRole, Ticket};
 
 use crate::podman::{self, ContainerMode};
 use crate::store::Store;
@@ -103,6 +103,26 @@ impl Config {
     }
 }
 
+/// In-memory PM-chat grill draft (spec §4): a ticket being specified
+/// BEFORE it exists. Only finalizing a draft persists the ticket, so the
+/// board never shows half-grilled tickets. Process-local by design — a
+/// restart abandons in-progress grills (they were never created).
+/// One message in a PM-chat grill conversation.
+#[derive(Clone, Debug)]
+pub enum ChatTurn {
+    /// The PM speaking (question or decision).
+    Pm(String),
+    /// The human speaking (answer or skip case).
+    You(String),
+}
+
+#[derive(Clone)]
+pub struct PmDraft {
+    pub ticket: Ticket,
+    /// Chat history in order (PM questions/decisions, human answers/cases).
+    pub history: Vec<ChatTurn>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Store>,
@@ -119,6 +139,8 @@ pub struct AppState {
     pub cancelled: Arc<Mutex<HashSet<String>>>,
     /// Pending human note per ticket, delivered once via the control channel.
     pub pending_notes: Arc<Mutex<HashMap<String, String>>>,
+    /// PM-chat grill drafts (ticket id -> draft), in-memory only (see PmDraft).
+    pub pm_drafts: Arc<Mutex<HashMap<String, PmDraft>>>,
     /// Currently running agent subprocess (for cancel/kill).
     pub current_child: Arc<Mutex<Option<tokio::process::Child>>>,
     /// Global scheduler pause (tray "pause after current ticket"): when
@@ -142,6 +164,7 @@ impl AppState {
             paused: Arc::new(Mutex::new(HashSet::new())),
             cancelled: Arc::new(Mutex::new(HashSet::new())),
             pending_notes: Arc::new(Mutex::new(HashMap::new())),
+            pm_drafts: Arc::new(Mutex::new(HashMap::new())),
             current_child: Arc::new(Mutex::new(None)),
             global_paused: Arc::new(Mutex::new(false)),
             started_at: std::time::Instant::now(),

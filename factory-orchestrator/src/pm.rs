@@ -2,8 +2,11 @@
 //!
 //! No container, no filesystem: it grills the human in the ticket page with
 //! frontier questions and recommended answers, one round at a time,
-//! updating the draft live. It may hand off only when its checklist is met;
-//! the human may override-skip with a recorded reason.
+//! updating the draft live. It may hand off only when its checklist is met —
+//! or when the PM itself approves a skip: the human makes their case in
+//! chat and the PM decides whether the ticket may be created with missing
+//! detail (waived checklist items are recorded on the ticket). The human
+//! can never bypass the PM.
 //! It classifies design need *with human confirmation*:
 //!   UI/visual           -> full Designer
 //!   complex backend     -> lightweight technical-spec Designer
@@ -148,6 +151,71 @@ pub fn apply_answer(ticket: &mut Ticket, question_id: &str, answer: &str) -> Res
     Ok(())
 }
 
+/// Outcome of the PM deciding a skip request (see `evaluate_skip`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkipDecision {
+    pub approved: bool,
+    /// Checklist items the PM waived (empty when denied).
+    pub waived: Vec<String>,
+    /// PM bubble text explaining the decision to the human.
+    pub message: String,
+}
+
+impl SkipDecision {
+    /// Text recorded on the ticket when the PM approves a skip: the
+    /// decision, the waived items and the human's case, in one line.
+    pub fn recorded(&self, justification: &str) -> String {
+        format!(
+            "PM-approved skip — waived: {}; case: {}",
+            self.waived.join(", "),
+            justification.trim()
+        )
+    }
+}
+
+/// The PM — not the human — decides whether a ticket may be created
+/// before its checklist is met. The human makes their case in chat; the
+/// PM approves only when the ticket still describes something concrete
+/// (a description exists) and the case is substantive. Approval waives
+/// the still-missing checklist items by name; denial tells the human
+/// exactly what is missing and the grill continues.
+pub fn evaluate_skip(ticket: &Ticket, justification: &str) -> SkipDecision {
+    let case = justification.trim();
+    if ticket.description.trim().is_empty() {
+        return SkipDecision {
+            approved: false,
+            waived: vec![],
+            message: "I can't create a ticket about nothing — first tell me what should change.".into(),
+        };
+    }
+    if case.chars().count() < 30 {
+        return SkipDecision {
+            approved: false,
+            waived: vec![],
+            message: "That's not much of a case. Tell me why creating it now is safe — e.g. a trivial change, or criteria you'll write before Dev starts.".into(),
+        };
+    }
+    let mut waived: Vec<String> = Vec::new();
+    if ticket.acceptance_criteria.is_empty()
+        || !ticket.acceptance_criteria.iter().all(|c| is_testable(c))
+    {
+        waived.push("testable acceptance criteria".into());
+    }
+    if ticket.constraints.trim().is_empty() {
+        waived.push("constraints".into());
+    }
+    let waived_text = if waived.is_empty() {
+        "nothing — your checklist is already met".to_string()
+    } else {
+        waived.join(", ")
+    };
+    SkipDecision {
+        approved: true,
+        message: format!("Approved. I'll create it now with {waived_text} waived — recorded on the ticket."),
+        waived,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +253,38 @@ mod tests {
         apply_answer(&mut t, "q-constraints", "No breaking changes").unwrap();
         assert!(t.can_handoff());
         assert!(t.pm_checklist_met);
+    }
+
+    #[test]
+    fn pm_refuses_skip_without_description() {
+        // No description: the PM will not create a ticket about nothing,
+        // however persuasive the case sounds.
+        let t = draft();
+        let d = evaluate_skip(&t, "this is a very convincing and detailed case for skipping");
+        assert!(!d.approved);
+        assert!(d.waived.is_empty());
+    }
+
+    #[test]
+    fn pm_refuses_skip_with_thin_case() {
+        let mut t = draft();
+        apply_answer(&mut t, "q-description", "Users cannot export data.").unwrap();
+        let d = evaluate_skip(&t, "trivial ticket");
+        assert!(!d.approved, "a one-liner is not a case: {d:?}");
+    }
+
+    #[test]
+    fn pm_approves_skip_and_names_waived_items() {
+        let mut t = draft();
+        apply_answer(&mut t, "q-description", "Users cannot export data.").unwrap();
+        let case = "One-line CSS fix; I will write the criteria on the PR before Dev starts.";
+        let d = evaluate_skip(&t, case);
+        assert!(d.approved, "substantive case with a description should pass: {d:?}");
+        assert_eq!(d.waived, vec!["testable acceptance criteria", "constraints"]);
+        let recorded = d.recorded(case);
+        assert!(recorded.contains("PM-approved skip"), "recorded text must name the PM: {recorded}");
+        assert!(recorded.contains("testable acceptance criteria"));
+        assert!(recorded.contains(case));
     }
 
     #[test]

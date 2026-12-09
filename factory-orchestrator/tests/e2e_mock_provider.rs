@@ -238,7 +238,8 @@ async fn create_ticket(client: &reqwest::Client, base: &str, project_id: &str, t
 
 async fn make_ready(client: &reqwest::Client, base: &str, id: &str, approve: bool) {
     api(client, reqwest::Method::POST, &format!("{base}/api/tickets/{id}/override-skip"),
-        Some(json!({"reason": "trivial e2e fixture"}))).await;
+        // The PM decides skip requests: the case must be substantive.
+        Some(json!({"reason": "trivial e2e fixture: single greeting file, criteria verified by the test itself"}))).await;
     if approve {
         api(client, reqwest::Method::POST, &format!("{base}/api/tickets/{id}/approve-design"), None).await;
     }

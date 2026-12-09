@@ -258,8 +258,16 @@ pub fn build_app(state: AppState) -> Router {
         .route("/router", get(router_page_ep))
         .route("/projects", get(projects_page_ep))
         .route("/setup", get(setup_page_ep))
+        .route("/pm", get(pm_chat_page_ep))
         // UI form actions
         .route("/ui/tickets/create", post(ui_create_ticket))
+        // PM chat (grill-before-create): draft-grill a ticket in memory,
+        // persist only when the PM checklist is met (or the PM approves a skip).
+        .route("/ui/pm-chat/start", post(ui_pm_chat_start))
+        .route("/ui/pm-chat/{id}/answer", post(ui_pm_chat_answer))
+        .route("/ui/pm-chat/{id}/create", post(ui_pm_chat_create))
+        .route("/ui/pm-chat/{id}/skip", post(ui_pm_chat_skip))
+        .route("/ui/pm-chat/{id}/discard", post(ui_pm_chat_discard))
         .route("/ui/tickets/{id}/answer", post(ui_answer))
         .route("/ui/tickets/{id}/grill-complete", post(ui_grill_complete))
         .route("/ui/tickets/{id}/override-skip", post(ui_override_skip))
@@ -321,6 +329,7 @@ fn has_usable_account(state: &AppState) -> bool {
 /// CLI/MCP/tray keep working during setup.
 fn gated_path(path: &str) -> bool {
     path == "/"
+        || path == "/pm"
         || path == "/partials/board"
         || path == "/agents"
         || path == "/projects"
@@ -533,7 +542,7 @@ fn do_answer(state: &AppState, ticket: &mut Ticket, question_id: &str, answer: &
 fn do_grill_complete(state: &AppState, ticket: &mut Ticket) -> Result<(), ApiError> {
     pm::refresh_checklist(ticket);
     if !ticket.can_handoff() {
-        return Err(err(StatusCode::CONFLICT, "PM checklist not met: criteria must be testable and project/size/constraints set (or use override-skip)"));
+        return Err(err(StatusCode::CONFLICT, "PM checklist not met: criteria must be testable and project/size/constraints set (or get the PM to approve creating it anyway)"));
     }
     if ticket.stage == Stage::Intake {
         advance_machine(state, ticket, StageEvent::GrillComplete)?;
@@ -544,14 +553,28 @@ fn do_grill_complete(state: &AppState, ticket: &mut Ticket) -> Result<(), ApiErr
     Ok(())
 }
 
-fn do_override_skip(state: &AppState, ticket: &mut Ticket, reason: &str) -> Result<(), ApiError> {
-    if reason.trim().is_empty() {
-        return Err(err(StatusCode::BAD_REQUEST, "override-skip requires a reason"));
+/// The PM — not the human — decides whether grilling may be skipped
+/// (`pm::evaluate_skip`): the human makes their case, the PM approves
+/// or refuses. On approval the PM-approved skip (waived items + case)
+/// is recorded on the ticket and persisted; the caller then advances
+/// the ticket (`do_grill_complete`). Denial persists nothing.
+fn apply_pm_skip(state: &AppState, ticket: &mut Ticket, justification: &str) -> Result<pm::SkipDecision, ApiError> {
+    let decision = pm::evaluate_skip(ticket, justification);
+    if decision.approved {
+        ticket.override_skip = Some(decision.recorded(justification));
+        state.store.put_ticket(ticket).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        log_human_event(
+            state,
+            &ticket.id,
+            &format!(
+                "PM approved grilling skip — waived: {}; case: {}",
+                decision.waived.join(", "),
+                justification.trim()
+            ),
+            true,
+        );
     }
-    ticket.override_skip = Some(reason.to_string());
-    state.store.put_ticket(ticket).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    log_human_event(state, &ticket.id, &format!("grilling override-skipped: {reason}"), true);
-    do_grill_complete(state, ticket)
+    Ok(decision)
 }
 
 fn do_approve_design(state: &AppState, ticket: &mut Ticket) -> Result<(), ApiError> {
@@ -798,7 +821,11 @@ async fn override_skip(
 ) -> Result<Json<Ticket>, ApiError> {
     require_human(&state, &headers)?;
     let mut t = load_ticket(&state, &id)?;
-    do_override_skip(&state, &mut t, &req.reason)?;
+    let decision = apply_pm_skip(&state, &mut t, &req.reason)?;
+    if !decision.approved {
+        return Err(err(StatusCode::CONFLICT, decision.message));
+    }
+    do_grill_complete(&state, &mut t)?;
     Ok(Json(t))
 }
 
@@ -1826,7 +1853,7 @@ async fn board_page_ep(
         has_project: !projects.is_empty(),
         has_team,
     };
-    Ok(Html(templates::board_page(&projects, &tickets, &infos, &setup)))
+    Ok(Html(templates::board_page(&tickets, &infos, &setup)))
 }
 
 async fn board_partial_ep(
@@ -1944,6 +1971,290 @@ async fn ui_create_ticket(
     }
 }
 
+// ─────────────────────── PM chat (grill-before-create) ───────────────────────
+// First tab: the PM grills the human against an in-memory draft; the
+// ticket is persisted only once the checklist is met (or the human
+// PM approves a skip with a recorded case), so the Board never shows
+// half-specified tickets.
+
+#[derive(Deserialize)]
+struct PmQuery {
+    draft: Option<String>,
+}
+
+async fn pm_chat_data(
+    state: &AppState,
+    draft_id: Option<&str>,
+    error: Option<String>,
+) -> templates::PmChatData {
+    let projects = state.store.list_projects().unwrap_or_default();
+    let (drafts, mine) = {
+        let map = state.pm_drafts.lock().await;
+        let mut list: Vec<(String, String)> = map
+            .iter()
+            .map(|(id, d)| (id.clone(), d.ticket.title.clone()))
+            .collect();
+        list.sort_by(|a, b| a.1.cmp(&b.1));
+        let mine = draft_id.and_then(|id| map.get(id).cloned());
+        (list, mine)
+    };
+    let draft = mine.map(|d| {
+        let project_name = projects
+            .iter()
+            .find(|p| p.id == d.ticket.project_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| d.ticket.project_id.clone());
+        let next_question = pm::frontier_questions(&d.ticket)
+            .into_iter()
+            .next()
+            .map(|q| templates::QuestionView {
+                id: q.id,
+                text: q.text,
+                recommended: q.recommended,
+                field: q.field,
+            });
+        templates::PmDraftView {
+            id: d.ticket.id.clone(),
+            ticket: d.ticket,
+            project_name,
+            history: d.history,
+            next_question,
+        }
+    });
+    templates::PmChatData { error, projects, drafts, draft }
+}
+
+async fn pm_chat_page_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<PmQuery>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let data = pm_chat_data(&state, q.draft.as_deref(), None).await;
+    Ok(Html(templates::pm_chat_page(&data)))
+}
+
+#[derive(Deserialize)]
+struct UiPmStartForm {
+    title: String,
+    project_id: String,
+    description: Option<String>,
+    criteria: Option<String>,
+    constraints: Option<String>,
+    size: Option<String>,
+    priority: Option<String>,
+}
+
+async fn ui_pm_chat_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<UiPmStartForm>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let title = form.title.trim().to_string();
+    let project_id = form.project_id.trim().to_string();
+    if title.is_empty() || project_id.is_empty() {
+        let data = pm_chat_data(&state, None, Some("Title and project are required.".into())).await;
+        return Ok(Html(templates::pm_chat_main(&data)));
+    }
+    let size = match form.size.as_deref().map(Size::parse).unwrap_or(Some(Size::M)) {
+        Some(s) => s,
+        None => {
+            let data = pm_chat_data(&state, None, Some("Size must be S, M or L.".into())).await;
+            return Ok(Html(templates::pm_chat_main(&data)));
+        }
+    };
+    let priority = match form.priority.as_deref() {
+        Some("Low") => Priority::Low,
+        Some("High") => Priority::High,
+        Some("Urgent") => Priority::Urgent,
+        _ => Priority::Normal,
+    };
+    let mut ticket = Ticket::new(Uuid::new_v4().to_string(), title, project_id, size, priority);
+    let mut history: Vec<state::ChatTurn> = Vec::new();
+    // Pre-filled fields count as answered (identical PM logic to the
+    // ticket page) and open the chat as the first exchange.
+    if let Some(d) = non_empty(&form.description) {
+        let _ = pm::apply_answer(&mut ticket, "q-description", &d);
+        history.push(state::ChatTurn::You(format!("Description: {d}")));
+    }
+    if let Some(c) = non_empty(&form.criteria) {
+        let _ = pm::apply_answer(&mut ticket, "q-criteria", &c);
+        history.push(state::ChatTurn::You(format!("Acceptance criteria: {c}")));
+    }
+    if let Some(c) = non_empty(&form.constraints) {
+        let _ = pm::apply_answer(&mut ticket, "q-constraints", &c);
+        history.push(state::ChatTurn::You(format!("Constraints: {c}")));
+    }
+    pm::refresh_checklist(&mut ticket);
+    let id = ticket.id.clone();
+    state
+        .pm_drafts
+        .lock()
+        .await
+        .insert(id.clone(), state::PmDraft { ticket, history });
+    let data = pm_chat_data(&state, Some(&id), None).await;
+    Ok(Html(templates::pm_chat_main(&data)))
+}
+
+#[derive(Deserialize)]
+struct UiPmAnswerForm {
+    question_id: String,
+    answer: String,
+}
+
+async fn ui_pm_chat_answer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<UiPmAnswerForm>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut error: Option<String> = None;
+    let mut missing = false;
+    {
+        let mut drafts = state.pm_drafts.lock().await;
+        match drafts.get_mut(&id) {
+            Some(draft) => {
+                let qtext = pm::frontier_questions(&draft.ticket)
+                    .iter()
+                    .find(|q| q.id == form.question_id)
+                    .map(|q| q.text.clone())
+                    .unwrap_or_else(|| form.question_id.clone());
+                match pm::apply_answer(&mut draft.ticket, &form.question_id, &form.answer) {
+                    Ok(()) => {
+                        draft.history.push(state::ChatTurn::Pm(qtext));
+                        draft.history.push(state::ChatTurn::You(form.answer.trim().to_string()));
+                    }
+                    Err(e) => error = Some(e),
+                }
+            }
+            None => {
+                missing = true;
+                error = Some("This grill draft no longer exists (the factory may have restarted) — start again.".into());
+            }
+        }
+    }
+    let data = pm_chat_data(&state, if missing { None } else { Some(&id) }, error).await;
+    Ok(Html(templates::pm_chat_main(&data)))
+}
+
+/// Persist a grilled draft: checklist (or PM-approved skip) met ->
+/// GrillComplete twice (Intake -> NeedsGrilling -> DesignPending),
+/// exactly like the ticket-page handoff. Failures keep the draft alive.
+async fn finalize_pm_draft(state: &AppState, id: &str) -> Result<Ticket, ApiError> {
+    let mut ticket = {
+        let drafts = state.pm_drafts.lock().await;
+        drafts.get(id).map(|d| d.ticket.clone())
+    }
+    .ok_or_else(|| {
+        err(
+            StatusCode::NOT_FOUND,
+            "grill draft not found (the factory may have restarted)",
+        )
+    })?;
+    pm::refresh_checklist(&mut ticket);
+    if !ticket.can_handoff() {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "PM checklist not met yet — answer the PM's questions (or convince the PM to approve creating it anyway) before creating.",
+        ));
+    }
+    do_grill_complete(state, &mut ticket)?;
+    state.pm_drafts.lock().await.remove(id);
+    state.broadcast(&ticket.id, "", "ticket created via PM chat", true);
+    Ok(ticket)
+}
+
+async fn pm_create_response(
+    state: &AppState,
+    id: &str,
+) -> Result<(HeaderMap, Html<String>), ApiError> {
+    match finalize_pm_draft(state, id).await {
+        Ok(ticket) => {
+            let mut out = HeaderMap::new();
+            if let Ok(v) = format!("/tickets/{}", ticket.id).parse() {
+                out.insert("HX-Redirect", v);
+            }
+            let data = pm_chat_data(state, None, None).await;
+            Ok((out, Html(templates::pm_chat_main(&data))))
+        }
+        Err(e) => {
+            let msg = e
+                .1
+                .0
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("could not create the ticket yet")
+                .to_string();
+            let exists = state.pm_drafts.lock().await.contains_key(id);
+            let data = pm_chat_data(state, if exists { Some(id) } else { None }, Some(msg)).await;
+            Ok((HeaderMap::new(), Html(templates::pm_chat_main(&data))))
+        }
+    }
+}
+
+async fn ui_pm_chat_create(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<(HeaderMap, Html<String>), ApiError> {
+    require_human(&state, &headers)?;
+    pm_create_response(&state, &id).await
+}
+
+/// The human asks the PM to create the ticket anyway; the PM decides
+/// (`pm::evaluate_skip`). Approval records a PM-approved skip on the
+/// draft (Create ticket then appears, like any grilled ticket);
+/// denial posts the PM's refusal as a chat bubble and the grill
+/// continues. The human can never bypass the PM.
+async fn ui_pm_chat_skip(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<ReasonReq>,
+) -> Result<(HeaderMap, Html<String>), ApiError> {
+    require_human(&state, &headers)?;
+    let case = form.reason.trim().to_string();
+    let mut missing = false;
+    {
+        let mut drafts = state.pm_drafts.lock().await;
+        match drafts.get_mut(&id) {
+            Some(d) => {
+                let decision = pm::evaluate_skip(&d.ticket, &case);
+                d.history.push(state::ChatTurn::You(format!("Can we create it anyway? {case}")));
+                d.history.push(state::ChatTurn::Pm(decision.message.clone()));
+                if decision.approved {
+                    d.ticket.override_skip = Some(decision.recorded(&case));
+                }
+            }
+            None => missing = true,
+        }
+    }
+    if missing {
+        let data = pm_chat_data(
+            &state,
+            None,
+            Some("This grill draft no longer exists (the factory may have restarted) — start again.".into()),
+        )
+        .await;
+        return Ok((HeaderMap::new(), Html(templates::pm_chat_main(&data))));
+    }
+    let data = pm_chat_data(&state, Some(&id), None).await;
+    Ok((HeaderMap::new(), Html(templates::pm_chat_main(&data))))
+}
+
+async fn ui_pm_chat_discard(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    state.pm_drafts.lock().await.remove(&id);
+    let data = pm_chat_data(&state, None, None).await;
+    Ok(Html(templates::pm_chat_main(&data)))
+}
+
 #[derive(Deserialize)]
 struct UiAnswerForm {
     question_id: String,
@@ -1986,7 +2297,12 @@ async fn ui_override_skip(
 ) -> Result<Html<String>, ApiError> {
     require_human(&state, &headers)?;
     let mut t = load_ticket(&state, &id)?;
-    do_override_skip(&state, &mut t, &form.reason)?;
+    let decision = apply_pm_skip(&state, &mut t, &form.reason)?;
+    if decision.approved {
+        do_grill_complete(&state, &mut t)?;
+    } else {
+        log_human_event(&state, &t.id, &format!("PM refused grilling skip: {}", decision.message), false);
+    }
     ticket_main_html(&state, &id).await
 }
 
@@ -2398,7 +2714,7 @@ mod profile_file_tests {
         let res = app.clone().oneshot(Request::builder().uri("/").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
         assert_eq!(res.headers().get("location").unwrap(), "/setup");
-        for uri in ["/agents", "/projects", "/tickets/some-id"] {
+        for uri in ["/pm", "/agents", "/projects", "/tickets/some-id"] {
             let res = app.clone().oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(res.status(), StatusCode::SEE_OTHER, "{uri} must redirect while gated");
         }
@@ -2435,6 +2751,170 @@ mod profile_file_tests {
         let res = app.clone().oneshot(Request::builder().uri("/setup").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
         assert_eq!(res.headers().get("location").unwrap(), "/");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// PM chat (grill-before-create): starting a grill creates only an
+    /// in-memory draft; answering the frontier questions and creating
+    /// persists a grilled ticket (DesignPending) and redirects to it.
+    #[tokio::test]
+    async fn pm_chat_grills_before_creating() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!("factory-pmchat-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::state::Config {
+            bind: "127.0.0.1:4319".parse().unwrap(),
+            db_path: dir.join("factory.redb"),
+            keys_path: dir.join("router-keys.json"),
+            container_mode: crate::podman::ContainerMode::Local,
+            agent_bin: std::path::PathBuf::new(),
+            access_token: None,
+            concurrency: 1,
+        };
+        let state = crate::bootstrap(config).expect("bootstrap");
+        let store = state.store.clone();
+        let app = build_app(state);
+
+        // A project for the grilled ticket to belong to (REST create).
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"proj","path":"/tmp/proj"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let project_id = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Start a grill with just a title: the PM asks the rest.
+        let form = format!("title=Export+button&project_id={project_id}&size=M&priority=Normal");
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/ui/pm-chat/start")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(html.contains("Send answer"), "first PM question must be asked");
+        let draft_id = html
+            .split("/ui/pm-chat/")
+            .nth(1)
+            .and_then(|s| s.split('/').next())
+            .expect("draft id in the answer form action")
+            .to_string();
+        // Grill-before-create: the draft is NOT in the store yet.
+        assert!(
+            store.get_ticket(&draft_id).unwrap().is_none(),
+            "draft must not be persisted before creation"
+        );
+
+        // Answer the description first, then try to skip grilling with a
+        // thin case: the PM decides, and a one-word case is refused in
+        // chat — the draft stays unpersisted and grilling continues.
+        let form = "question_id=q-description&answer=Users+cannot+export+data.";
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/ui/pm-chat/{draft_id}/answer"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/ui/pm-chat/{draft_id}/skip"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("reason=no"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(html.contains("not much of a case"), "PM must refuse a thin skip case in chat: {html}");
+        assert!(
+            store.get_ticket(&draft_id).unwrap().is_none(),
+            "PM refusal must not persist the draft"
+        );
+
+        // Answer the remaining checklist frontier (criteria, constraints).
+        for (qid, answer) in [
+            (
+                "q-criteria",
+                "Export+button+downloads+a+CSV+file%0AExisting+tests+still+pass",
+            ),
+            ("q-constraints", "No+breaking+changes"),
+        ] {
+            let form = format!("question_id={qid}&answer={answer}");
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/ui/pm-chat/{draft_id}/answer"))
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(Body::from(form))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "answer {qid}");
+        }
+
+        // Create: persisted as a fully grilled ticket, redirect to it.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/ui/pm-chat/{draft_id}/create"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers().get("hx-redirect").unwrap(),
+            format!("/tickets/{draft_id}").as_str()
+        );
+        let ticket = store
+            .get_ticket(&draft_id)
+            .unwrap()
+            .expect("ticket persisted on create");
+        assert_eq!(ticket.stage, Stage::DesignPending);
+        assert_eq!(ticket.acceptance_criteria.len(), 2);
+        assert!(ticket.pm_checklist_met);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
