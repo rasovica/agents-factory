@@ -234,8 +234,11 @@ cargo build --workspace
 
 `factory serve` binds `127.0.0.1:4319` by default (override with
 `FACTORY_BIND` / `--bind`). A non-loopback bind is refused unless
-`FACTORY_ACCESS_TOKEN` is set. State lives in `.factory-data/`
-(redb database + host-only `router-keys.json`, mode `0600`, gitignored).
+`FACTORY_ACCESS_TOKEN` is set. State (redb database + host-only
+`router-keys.json`, mode `0600`, written atomically, gitignored) lives
+in the data home: `$FACTORY_HOME`, else an existing legacy
+`.factory-data/` in the working dir, else an XDG/`%LOCALAPPDATA%`
+`agent-factory` dir outside the repo.
 
 CLI intake works too: `factory ticket create --title T --project ID`.
 
@@ -337,7 +340,8 @@ Notes for self-hosting:
   to run the new code.
 - `.factory/profile.toml` is the only committed factory file: no secrets
   ever go in it (provider keys stay host-only in `router-keys.json`).
-  Runtime state lives in `.factory-data/` (gitignored).
+  Runtime state lives in the data home (legacy `.factory-data/` or an
+  XDG/`%LOCALAPPDATA%` dir — see above; both gitignored/outside-repo).
 - To make the factory work on *your* project instead, copy the shape:
   commit a `.factory/profile.toml` with your stack image (from
   `scripts/build-images.sh`) and test command into your repo, then
@@ -349,7 +353,7 @@ Notes for self-hosting:
 | Variable | Meaning |
 |---|---|
 | `FACTORY_BIND` | listen address (default `127.0.0.1:4319`) |
-| `FACTORY_HOME` | data dir (default `.factory-data`) |
+| `FACTORY_HOME` | data dir (default: legacy `.factory-data/` if present, else XDG/`%LOCALAPPDATA%` `agent-factory`) |
 | `FACTORY_DB` / `FACTORY_ROUTER_KEYS` | explicit db / keys-file paths |
 | `FACTORY_ACCESS_TOKEN` | required for non-loopback binds / remote UI access |
 | `FACTORY_CONTAINER_MODE` | `auto` \| `podman` \| `local` |

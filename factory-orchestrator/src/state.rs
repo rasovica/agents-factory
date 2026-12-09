@@ -28,14 +28,54 @@ pub struct Config {
     pub concurrency: usize,
 }
 
+/// Default data home when FACTORY_HOME is unset: outside the repo
+/// (XDG data home on unix, %LOCALAPPDATA% on Windows) so state — above
+/// all the host-only router keys file — isn't sitting in a directory
+/// people tar up, sync, or accidentally commit. Existing installs keep
+/// their legacy CWD-relative `.factory-data/` (used whenever present),
+/// so upgrading never orphans data.
+fn default_home() -> PathBuf {
+    let legacy = PathBuf::from(".factory-data");
+    if legacy.exists() {
+        return legacy;
+    }
+    #[cfg(windows)]
+    {
+        for var in ["LOCALAPPDATA", "APPDATA"] {
+            if let Ok(v) = std::env::var(var) {
+                if !v.is_empty() {
+                    return PathBuf::from(v).join("agent-factory");
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(v) = std::env::var("XDG_DATA_HOME") {
+            if !v.is_empty() {
+                return PathBuf::from(v).join("agent-factory");
+            }
+        }
+        if let Ok(v) = std::env::var("HOME") {
+            if !v.is_empty() {
+                return PathBuf::from(v).join(".local").join("share").join("agent-factory");
+            }
+        }
+    }
+    legacy
+}
+
 impl Config {
     pub fn from_env() -> Config {
         let bind: SocketAddr = std::env::var("FACTORY_BIND")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(|| "127.0.0.1:4319".parse().unwrap());
-        let home = std::env::var("FACTORY_HOME").unwrap_or_else(|_| ".factory-data".into());
-        let home = PathBuf::from(home);
+        let home = std::env::var("FACTORY_HOME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_home);
         Config {
             bind,
             db_path: std::env::var("FACTORY_DB")
@@ -209,13 +249,45 @@ mod tests {
         let s = "Name:\tfactory\nVmRSS:\t  20480 kB\nVmSize:\t 999 kB\n";
         assert_eq!(parse_rss_kb(s), Some(20480));
     }
+
+    #[test]
+    fn keys_roundtrip_atomic_and_private() {
+        let dir = std::env::temp_dir().join(format!("factory-keys-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("router-keys.json");
+        let mut keys = HashMap::new();
+        keys.insert("acc-1".to_string(), "sk-one".to_string());
+        save_keys(&path, &keys).expect("save keys");
+        assert_eq!(load_keys(&path).get("acc-1").map(|s| s.as_str()), Some("sk-one"));
+        // Overwrite replaces atomically and round-trips.
+        keys.insert("acc-2".to_string(), "sk-two".to_string());
+        save_keys(&path, &keys).expect("save keys again");
+        let loaded = load_keys(&path);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.get("acc-2").map(|s| s.as_str()), Some("sk-two"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "keys file must be 0600");
+            let dmode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dmode, 0o700, "keys dir created by save_keys must be 0700");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 // ─────────────────────── router keys host file ───────────────────────
 //
-// Keys live only in this host-side file (0600 on unix, gitignored), loaded
-// into the in-memory pool at startup. They are never written to redb and
-// never echoed to the browser (spec §7).
+// Keys live only in this host-side file, loaded into the in-memory pool
+// at startup. They are never written to redb and never echoed to the
+// browser (spec §7). Written atomically (tempfile + rename) with mode
+// 0600 from creation on unix — never readable by other local users
+// mid-write — and the data dir is created private (0700) when we create
+// it. This is the usual local-CLI tradeoff (like ~/.aws/credentials):
+// it stops other users and accidental git commits (gitignored), but
+// same-user processes/backups can still read it. An OS keychain or an
+// age-encrypted file could replace this later without caller changes.
 
 pub fn load_keys(path: &std::path::Path) -> HashMap<String, String> {
     match std::fs::read(path) {
@@ -226,14 +298,49 @@ pub fn load_keys(path: &std::path::Path) -> HashMap<String, String> {
 
 pub fn save_keys(path: &std::path::Path, keys: &HashMap<String, String>) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        if !parent.as_os_str().is_empty() {
+            #[cfg(unix)]
+            let existed = parent.exists();
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("creating keys dir: {e}"))?;
+            #[cfg(unix)]
+            if !existed {
+                // Only tighten dirs we just created — never chmod a
+                // pre-existing dir the user pointed us at (e.g. $HOME).
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
     }
     let data = serde_json::to_vec_pretty(keys).map_err(|e| e.to_string())?;
-    std::fs::write(path, data).map_err(|e| format!("writing router keys: {e}"))?;
+    // Atomic replace: write a private temp file in the same dir, then
+    // rename over the target. On unix the temp file is 0600 from
+    // creation (no readable-by-others window); a crash mid-write leaves
+    // the previous keys file intact instead of truncated.
+    let tmp = path.with_extension(format!("json.tmp{}", std::process::id()));
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| format!("writing router keys: {e}"))?;
+        use std::io::Write;
+        f.write_all(&data).map_err(|e| format!("writing router keys: {e}"))?;
+        let _ = f.sync_all();
+    }
     #[cfg(unix)]
     {
+        // Belt and braces if a stale temp file pre-existed looser.
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        // Windows rename may refuse to replace an existing destination.
+        let _ = std::fs::remove_file(path);
+        std::fs::rename(&tmp, path).map_err(|e| format!("writing router keys: {e}"))?;
     }
     Ok(())
 }
