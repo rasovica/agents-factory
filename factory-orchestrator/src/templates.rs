@@ -31,13 +31,13 @@ body{margin:0;font:1rem/1.5 system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif
 .skip-link{position:absolute;left:-9999px;top:auto;width:1px;height:1px;overflow:hidden}
 .skip-link:focus{position:static;width:auto;height:auto;padding:.75rem 1rem;background:var(--ink);color:#fff;display:inline-block}
 header.site{background:var(--ink);color:#fff;padding:.75rem 1rem}
-header.site .bar{max-width:75rem;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;align-items:center}
+header.site .bar{max-width:88rem;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;align-items:center}
 header.site .brand{font-weight:700;font-size:1.125rem;color:#fff;text-decoration:none}
 nav.primary{display:flex;gap:.25rem;flex-wrap:wrap}
 nav.primary a{color:#fff;text-decoration:none;padding:.5rem .75rem;border-radius:.375rem;min-height:2.5rem;display:inline-flex;align-items:center}
 nav.primary a[aria-current="page"]{background:#fff;color:var(--ink);font-weight:600}
-main{max-width:75rem;margin:0 auto;padding:1rem}
-footer.site{max-width:75rem;margin:0 auto;padding:1rem;color:var(--muted);font-size:.875rem}
+main{max-width:88rem;margin:0 auto;padding:1rem}
+footer.site{max-width:88rem;margin:0 auto;padding:1rem;color:var(--muted);font-size:.875rem}
 h1{font-size:1.5rem;margin:.5rem 0 1rem}
 h2{font-size:1.25rem;margin:1.5rem 0 .75rem}
 h3{font-size:1rem;margin:.75rem 0 .25rem}
@@ -54,7 +54,10 @@ fieldset{border:2px solid var(--line);border-radius:.375rem;margin:1rem 0;paddin
 legend{font-weight:600;padding:0 .25rem}
 .radio-row label{display:inline-flex;align-items:center;gap:.35rem;font-weight:400;margin:.25rem 1rem .25rem 0;min-height:2.5rem}
 .radio-row input{width:auto;min-height:auto}
-.board{display:grid;grid-template-columns:repeat(auto-fit,minmax(16rem,1fr));gap:1rem;align-items:start}
+.board{display:grid;grid-template-columns:repeat(5,minmax(13rem,1fr));gap:.75rem;align-items:start;overflow-x:auto;padding-bottom:.5rem}
+.setup{border:2px solid var(--accent);background:#eff6ff;border-radius:.5rem;padding:.75rem 1rem;margin:0 0 1rem}
+.setup ol{margin:.25rem 0}
+.setup li{margin:.3rem 0}
 .column{background:#eef1f5;border:2px solid var(--line);border-radius:.5rem;padding:.75rem}
 .column>h2{margin-top:0;font-size:1.05rem}
 .card{background:var(--card);border:2px solid var(--line);border-radius:.5rem;padding:.75rem;margin:0 0 .75rem}
@@ -73,7 +76,7 @@ th{background:#eef1f5}
 progress{width:100%;height:1.25rem}
 ol.history li{margin:.35rem 0}
 pre{background:#fff;border:2px solid var(--line);border-radius:.375rem;padding:.75rem;overflow:auto}
-@media (max-width:40rem){.board{grid-template-columns:1fr}main{padding:.75rem}}
+@media (max-width:40rem){main{padding:.75rem}}
 "##;
 
 pub const PAGE_JS: &str = r##"
@@ -230,6 +233,17 @@ fn ticket_card(t: &Ticket, info: &CardInfo) -> String {
     if info.paused {
         extra.push_str(r##"<p class="meta"><span aria-hidden="true">⏸</span> Paused by you</p>"##);
     }
+    // Who acts next (spec §3 grouping) — say it on the card, not just by column.
+    let next = match t.stage {
+        Stage::Intake | Stage::NeedsGrilling => "Next: open the ticket and answer the PM's grilling questions.",
+        Stage::DesignPending => "Next: run the designer from the ticket page.",
+        Stage::DesignReview => "Next: approve the design on the ticket page.",
+        Stage::HumanReview => "Next: your approval is needed on the ticket page.",
+        _ => "",
+    };
+    if !next.is_empty() {
+        extra.push_str(&format!(r##"<p class="meta"><strong>{next}</strong></p>"##));
+    }
     format!(
         r##"<article class="card">
 <h3><a href="/tickets/{id}">{title}</a></h3>
@@ -271,12 +285,25 @@ pub fn board_columns(tickets: &[Ticket]) -> Vec<(&'static str, &'static str, Vec
         .collect()
 }
 
+fn empty_column_hint(id: &str) -> &'static str {
+    match id {
+        "needs-you" => "Nothing waiting on you. Tickets the PM is grilling you about, designs awaiting approval, and exception reviews appear here.",
+        "ready" => "No tickets ready. Once you approve a grilled ticket (and its design, if any), it lands here and agents pick it up automatically.",
+        "working" => "No agents working right now.",
+        "blocked" => "Nothing blocked. Blocked tickets keep their worktree and branch here for you to resume, retry, or discard.",
+        _ => "Nothing done yet. Tickets that pass QA (and any exception gate) are merged and land here.",
+    }
+}
+
 pub fn board_partial(tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>) -> String {
     let mut html = String::from(r##"<div id="board" class="board" hx-get="/partials/board" hx-trigger="refresh, every 15s">"##);
     for (name, id, items) in board_columns(tickets) {
-        html.push_str(&format!(r##"<section class="column" aria-labelledby="col-{id}"><h2 id="col-{id}">{name}</h2>"##));
+        html.push_str(&format!(
+            r##"<section class="column" aria-labelledby="col-{id}"><h2 id="col-{id}">{name} <span class="chip">{count}</span></h2>"##,
+            count = items.len()
+        ));
         if items.is_empty() {
-            html.push_str(r##"<p class="meta">No tickets here.</p>"##);
+            html.push_str(&format!(r##"<p class="meta">{}</p>"##, empty_column_hint(id)));
         }
         for t in &items {
             let empty = CardInfo { latest_event: String::new(), run_label: String::new(), blocked_reason: String::new(), paused: false };
@@ -303,29 +330,34 @@ fn radio_group(name: &str, legend: &str, options: &[(&str, &str)], checked: &str
 }
 
 pub fn new_ticket_form(projects: &[Project]) -> String {
+    if projects.is_empty() {
+        return r##"<section aria-labelledby="new-ticket-h">
+<h2 id="new-ticket-h">New ticket</h2>
+<p>Tickets belong to a project. <a href="/projects">Add a project first</a> — pointing the factory at a git clone also sets up its agent team (Designer, Dev, QA, DevOps, HR; the PM is built in) and loads its <code>.factory/profile.toml</code> if it has one.</p>
+</section>"##
+            .to_string();
+    }
     let mut project_options = String::new();
     for p in projects {
         project_options.push_str(&format!(r##"<option value="{}">{}</option>"##, esc(&p.id), esc(&p.name)));
     }
-    if projects.is_empty() {
-        project_options.push_str(r##"<option value="">(add a project first)</option>"##);
-    }
     format!(
         r##"<section aria-labelledby="new-ticket-h">
-<h2 id="new-ticket-h">New ticket</h2>
+<h2 id="new-ticket-h">New ticket — the PM takes it from here</h2>
+<p class="meta">Give the PM a title and a rough description. Creating the ticket opens it right away: the PM then <strong>grills you</strong> with a few frontier questions (recommended answers pre-filled) to turn it into a testable ticket with acceptance criteria. When the PM's checklist is met you hand off, approve any design, and the ticket becomes Ready — agents then pick it up automatically. Pre-fill anything you already know below; everything else can stay blank for the grilling.</p>
 <form id="ticket-create-form" hx-post="/ui/tickets/create" hx-target="#board" hx-swap="innerHTML">
-<label for="nt-title">Title</label>
+<label for="nt-title">Title — what should change?</label>
 <input id="nt-title" name="title" type="text" required autocomplete="off">
-<label for="nt-description">Description</label>
-<textarea id="nt-description" name="description" rows="3"></textarea>
 <label for="nt-project">Project</label>
 <select id="nt-project" name="project_id" required>{project_options}</select>
+<label for="nt-description">Description — rough is fine, the PM will sharpen it</label>
+<textarea id="nt-description" name="description" rows="3"></textarea>
 {size}{prio}
-<label for="nt-criteria">Acceptance criteria (one per line)</label>
+<label for="nt-criteria">Acceptance criteria (optional — or draft them with the PM, one per line)</label>
 <textarea id="nt-criteria" name="criteria" rows="3"></textarea>
-<label for="nt-constraints">Constraints</label>
+<label for="nt-constraints">Constraints (optional)</label>
 <input id="nt-constraints" name="constraints" type="text">
-<button class="primary" id="nt-submit" type="submit">Create ticket</button>
+<button class="primary" id="nt-submit" type="submit">Create ticket — then answer the PM</button>
 </form>
 </section>"##,
         project_options = project_options,
@@ -334,9 +366,42 @@ pub fn new_ticket_form(projects: &[Project]) -> String {
     )
 }
 
-pub fn board_page(projects: &[Project], tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>) -> String {
+/// Setup state for the board's "Getting started" strip: what's still
+/// missing before agents can actually work (spec §4–§7 onboarding).
+#[derive(Clone, Debug, Default)]
+pub struct BoardSetup {
+    pub has_project: bool,
+    pub has_team: bool,
+    pub has_router_account: bool,
+}
+
+fn getting_started(setup: &BoardSetup) -> String {
+    let mut items = String::new();
+    if !setup.has_project {
+        items.push_str(r##"<li><strong>Add a project.</strong> On the <a href="/projects">Projects page</a>, point the factory at a git clone. Adding a project sets up its team (Designer, Dev, QA, DevOps, HR agents — the PM is built in) and loads the repo's <code>.factory/profile.toml</code> when present.</li>"##);
+    } else if !setup.has_team {
+        items.push_str(r##"<li><strong>Set up your project team.</strong> On the <a href="/projects">Projects page</a>, choose “Set up project team” so the project has its Designer, Dev, QA, DevOps and HR agents.</li>"##);
+    }
+    if !setup.has_router_account {
+        items.push_str(r##"<li><strong>Add an LLM provider account.</strong> On the <a href="/router">Router page</a>, add an OpenAI-compatible endpoint and API key. Agents cannot run without one; keys stay on this host and never enter a container.</li>"##);
+    }
+    if items.is_empty() {
+        return String::new();
+    }
+    let tail = if setup.has_project {
+        r##"<p class="meta">Then create a ticket below: the PM grills you on it, you approve it (and any design), it becomes Ready, and agents take it from there.</p>"##
+    } else {
+        ""
+    };
+    format!(
+        r##"<section class="setup" aria-labelledby="setup-h"><h2 id="setup-h">Getting started</h2><ol>{items}</ol>{tail}</section>"##
+    )
+}
+
+pub fn board_page(projects: &[Project], tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>, setup: &BoardSetup) -> String {
     let body = format!(
-        "<h1>Board</h1>{board}{form}",
+        "<h1>Board</h1>{setup}{board}{form}",
+        setup = getting_started(setup),
         board = board_partial(tickets, infos),
         form = new_ticket_form(projects),
     );
@@ -384,7 +449,7 @@ fn criteria_section(d: &TicketPageData) -> String {
     let t = &d.ticket;
     let mut s = format!(r##"<section aria-labelledby="crit-h"><h2 id="crit-h">Acceptance criteria</h2>"##);
     if t.acceptance_criteria.is_empty() {
-        s.push_str(r##"<p class="meta">No criteria yet — answer the grilling questions below.</p>"##);
+        s.push_str(r##"<p class="meta">No criteria yet — answer the PM's grilling questions above and they'll be drafted here.</p>"##);
     } else {
         s.push_str("<ol>");
         for (i, c) in t.acceptance_criteria.iter().enumerate() {
@@ -434,7 +499,7 @@ fn grilling_section(d: &TicketPageData) -> String {
         return String::new();
     }
     let mut s = format!(
-        r##"<section aria-labelledby="grill-h"><h2 id="grill-h">PM grilling — frontier questions</h2><p class="meta">Answer in order; recommended answers are pre-filled. The ticket can move on when the checklist is met (testable criteria, project, size and constraints set). You may also override-skip for a trivial ticket.</p>"##
+        r##"<section aria-labelledby="grill-h"><h2 id="grill-h">PM grilling — the PM needs your answers</h2><p class="meta">The project manager works host-side and turns your rough ticket into a testable one before any agent touches code. Answer in order; recommended answers are pre-filled — edit or accept them. The ticket can move on when the checklist is met (testable criteria, project, size and constraints set). You may also override-skip for a trivial ticket.</p>"##
     );
     for q in &d.questions {
         s.push_str(&format!(
@@ -584,7 +649,7 @@ pub fn ticket_main(d: &TicketPageData) -> String {
 <section aria-labelledby="desc-h"><h2 id="desc-h">Description</h2><p>{desc}</p>
 <p class="meta">Constraints: {cons}</p>
 <p class="meta">Non-goals: {nongoals}</p></section>
-{criteria}{design}{grilling}{actions}
+{grilling}{criteria}{design}{actions}
 <section aria-labelledby="note-h"><h2 id="note-h">Steering</h2>
 <form hx-post="/ui/tickets/{tid}/note" hx-target="#ticket-main" hx-swap="outerHTML">
 <label for="steer-note">Note for the running agent (injected at the next step boundary)</label>
@@ -616,20 +681,28 @@ pub fn ticket_page(d: &TicketPageData) -> String {
     page(&format!("Ticket: {}", d.ticket.title), "", &ticket_main(d))
 }
 
-pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion]) -> String {
+pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], projects: &[Project]) -> String {
     let mut rows = String::new();
     for a in agents {
+        let project_name = projects
+            .iter()
+            .find(|p| p.id == a.project_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| a.project_id.clone());
         rows.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.0}%</td><td>{:.0}</td><td>{}</td><td>{}</td></tr>",
             esc(&a.name),
             esc(a.role.as_str()),
-            esc(&a.project_id),
+            esc(&project_name),
             if a.active { "Active" } else { "Inactive" },
             a.score.qa_pass_rate * 100.0,
             a.score.tokens_per_success,
             a.score.loop_incidents,
             esc(&a.stack_fit.join(", ")),
         ));
+    }
+    if agents.is_empty() {
+        rows.push_str(r##"<tr><td colspan="8">No agents yet. <a href="/projects">Add a project</a> — its team (Designer, Dev, QA, DevOps, HR) is created automatically — or use “Set up project team” on an existing project there.</td></tr>"##);
     }
     let mut pending = String::new();
     for p in prompts.iter().filter(|p| !p.approved) {
@@ -657,6 +730,8 @@ pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion]) -> String {
     }
     let body = format!(
         r##"<h1>Agents</h1>
+<section aria-labelledby="team-h"><h2 id="team-h">How the team works</h2>
+<p>The <strong>PM</strong> is built into the orchestrator (host-side, no container — it grills you on every ticket). Each project gets its own roster of <strong>Designer, Dev, QA, DevOps and HR</strong> agents, run in ephemeral containers; QA always runs separately from Dev, and HR keeps the scorecards below. Adding a project creates this team automatically (or use <a href="/projects">Projects → Set up project team</a> for projects added earlier).</p></section>
 <section aria-labelledby="roster-h"><h2 id="roster-h">Roster &amp; scorecards</h2>
 <table><caption>Per-project agent roster with HR scorecards</caption>
 <thead><tr><th scope="col">Name</th><th scope="col">Role</th><th scope="col">Project</th><th scope="col">Status</th><th scope="col">QA pass</th><th scope="col">Tokens / success</th><th scope="col">Loop incidents</th><th scope="col">Stack fit</th></tr></thead>
@@ -748,46 +823,85 @@ pub fn router_page(
     page("Router", "/router", &router_main(accounts, by_account, by_model, totals))
 }
 
-pub fn projects_main(projects: &[Project]) -> String {
+/// Default team a project is expected to have (spec §5–§6): the PM is a
+/// host-side orchestrator service, so the per-project container roster is
+/// Designer, Dev ×2, QA, DevOps, HR.
+fn team_counts(p: &Project, agents: &[Agent]) -> Vec<(&'static str, usize)> {
+    use factory_domain::AgentRole::*;
+    [("Dev", Dev), ("Designer", Designer), ("QA", Qa), ("DevOps", DevOps), ("HR", Hr)]
+        .iter()
+        .map(|(label, role)| {
+            let n = agents.iter().filter(|a| a.project_id == p.id && a.role == *role).count();
+            (*label, n)
+        })
+        .collect()
+}
+
+fn team_complete(p: &Project, agents: &[Agent]) -> bool {
+    team_counts(p, agents).iter().all(|(_, n)| *n > 0)
+}
+
+pub fn projects_main(projects: &[Project], agents: &[Agent]) -> String {
     let mut cards = String::new();
     for p in projects {
+        let counts = team_counts(p, agents);
+        let team = if team_complete(p, agents) {
+            let parts: Vec<String> = counts.iter().filter(|(_, n)| *n > 0).map(|(label, n)| format!("{label} ×{n}")).collect();
+            format!(r##"Team set up ({}) — <a href="/agents">see Agents</a>"##, parts.join(" · "))
+        } else {
+            "Team not set up yet".to_string()
+        };
+        let setup_btn = if team_complete(p, agents) {
+            String::new()
+        } else {
+            format!(
+                r##"<form hx-post="/ui/projects/{id}/setup-team" hx-target="#projects-main" hx-swap="outerHTML"><button id="btn-setup-team-{id}" class="primary" type="submit">Set up project team</button></form>"##,
+                id = p.id
+            )
+        };
         cards.push_str(&format!(
             r##"<article class="card"><h3>{name}</h3>
 <p class="meta">Path: {path}</p>
 <p class="meta">Image: {image}</p>
 <p class="meta">Test: {test}</p>
 <p class="meta">Lint: {lint}</p>
-<form hx-post="/ui/projects/{id}/devops" hx-target="#projects-main" hx-swap="outerHTML"><button id="btn-devops-{id}" type="submit">Run DevOps profiler</button></form>
+<p class="meta">{team}</p>
+<div class="actions">{setup_btn}<form hx-post="/ui/projects/{id}/devops" hx-target="#projects-main" hx-swap="outerHTML"><button id="btn-devops-{id}" type="submit">Run DevOps profiler</button></form></div>
+<p class="meta">DevOps profiler inspects the repo (on the project's latest ticket) and proposes profile changes for your confirmation. A committed <code>.factory/profile.toml</code> is loaded automatically at onboarding instead.</p>
 </article>"##,
             name = esc(&p.name),
             path = esc(&p.path),
             image = esc(&p.profile.image),
             test = esc(&p.profile.test_command),
             lint = esc(&p.profile.lint_command),
+            team = team,
+            setup_btn = setup_btn,
             id = p.id,
         ));
     }
     let body = format!(
         r##"<div id="projects-main"><h1>Projects</h1>{cards}
 <section aria-labelledby="addp-h"><h2 id="addp-h">Add project</h2>
+<p class="meta">Point the factory at a git clone it can see (WSL-native path in Podman mode). Adding a project also <strong>sets up its default team</strong> — Designer, Dev ×2, QA, DevOps and HR agents (the PM is built into the orchestrator) — and loads the repo's <code>.factory/profile.toml</code> when present: leave image/test/lint on Auto/blank to use it.</p>
 <form hx-post="/ui/projects" hx-target="#projects-main" hx-swap="outerHTML">
 <label for="pj-name">Project name</label>
 <input id="pj-name" name="name" type="text" required autocomplete="off">
 <label for="pj-path">Mirror clone path (WSL-native)</label>
 <input id="pj-path" name="path" type="text" required autocomplete="off">
-<label for="pj-image">Container image</label>
+<label for="pj-image">Container image (Auto = .factory/profile.toml, else base)</label>
 <select id="pj-image" name="image">
+<option value="" selected>Auto — .factory/profile.toml (else base)</option>
 <option value="localhost/agent-factory-base:v1">base</option>
 <option value="localhost/agent-factory-node:v1">node</option>
 <option value="localhost/agent-factory-python:v1">python</option>
 <option value="localhost/agent-factory-rust:v1">rust</option>
 <option value="localhost/agent-factory-go:v1">go</option>
 </select>
-<label for="pj-test">Test command</label>
+<label for="pj-test">Test command (blank = Auto from .factory/profile.toml)</label>
 <input id="pj-test" name="test_command" type="text" autocomplete="off">
-<label for="pj-lint">Lint command</label>
+<label for="pj-lint">Lint command (blank = Auto from .factory/profile.toml)</label>
 <input id="pj-lint" name="lint_command" type="text" autocomplete="off">
-<button id="btn-add-project" class="primary" type="submit">Add project</button>
+<button id="btn-add-project" class="primary" type="submit">Add project — and set up its team</button>
 </form></section>
 </div>"##,
         cards = cards
@@ -795,8 +909,8 @@ pub fn projects_main(projects: &[Project]) -> String {
     body
 }
 
-pub fn projects_page(projects: &[Project]) -> String {
-    page("Projects", "/projects", &projects_main(projects))
+pub fn projects_page(projects: &[Project], agents: &[Agent]) -> String {
+    page("Projects", "/projects", &projects_main(projects, agents))
 }
 
 #[cfg(test)]
@@ -828,8 +942,9 @@ mod tests {
         };
         let t = fixture_ticket();
         let infos = std::collections::HashMap::new();
+        let setup = BoardSetup { has_project: true, has_team: true, has_router_account: true };
         let pages = [
-            board_page(&[project.clone()], &[t.clone()], &infos),
+            board_page(&[project.clone()], &[t.clone()], &infos, &setup),
             ticket_page(&TicketPageData {
                 ticket: t,
                 design_summary: String::new(), design_decisions: Vec::new(),
@@ -841,9 +956,9 @@ mod tests {
                 blocked_reason: String::new(), qa_criteria: Vec::new(),
                 paused: false, profile_proposal: String::new(),
             }),
-            agents_page(&[], &[]),
+            agents_page(&[], &[], &[project.clone()]),
             router_page(&[], &[], &[], (0, 0, 0.0)),
-            projects_page(&[project]),
+            projects_page(&[project.clone()], &[]),
         ];
         for html in &pages {
             assert!(html.contains("<html lang=\"en\">"), "missing lang");
@@ -852,9 +967,35 @@ mod tests {
             assert!(html.contains("aria-live=\"polite\""), "missing live region");
             assert!(!html.contains("onclick"), "no inline click handlers");
         }
-        let board = board_page(&[], &[], &infos);
+        let board = board_page(&[project.clone()], &[], &infos, &setup);
         assert!(board.contains("<button"), "missing real buttons");
         assert!(board.contains("for=\"nt-title\""), "board form inputs must be labelled");
+        // Intake form explains the PM flow instead of dumping a bare form.
+        assert!(board.contains("PM takes it from here"), "intake must explain the PM grill flow");
+        assert!(board.contains("answer the PM"), "intake submit must point at the grilling");
+
+        // Board CSS: exactly five columns in a row — never auto-fit wrapping
+        // (Done used to wrap underneath on narrower viewports).
+        assert!(CSS.contains("repeat(5,minmax(13rem,1fr))"), "board must be a fixed 5-column row");
+        assert!(!CSS.contains("auto-fit"), "board must not wrap columns");
+
+        // Getting-started strip appears while setup is incomplete.
+        let bare = BoardSetup::default();
+        let b2 = board_page(&[], &[], &infos, &bare);
+        assert!(b2.contains("Getting started"), "setup strip missing when nothing is configured");
+        assert!(b2.contains("Add a project"), "setup strip must name the first step");
+        assert!(b2.contains("LLM provider account"), "setup strip must name the router step");
+        // …and disappears once project + team + account exist.
+        assert!(!board.contains("Getting started"), "setup strip must hide when configured");
+
+        // Projects page offers team setup until the roster exists.
+        assert!(projects_main(&[project.clone()], &[]).contains("Set up project team"), "team setup button missing");
+        assert!(projects_main(&[project], &[]).contains("Auto — .factory/profile.toml"), "image select must default to profile auto-load");
+
+        // Agents page explains the built-in PM and the empty roster.
+        let ag = agents_page(&[], &[], &[]);
+        assert!(ag.contains("built into the orchestrator"), "agents page must explain the PM");
+        assert!(ag.contains("No agents yet"), "empty roster needs guidance");
     }
 }
 

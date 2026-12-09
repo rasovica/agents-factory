@@ -235,6 +235,7 @@ pub fn build_app(state: AppState) -> Router {
         // Projects / agents
         .route("/api/projects", post(create_project).get(list_projects))
         .route("/api/projects/{id}/profile/confirm", post(confirm_profile_ep))
+        .route("/api/projects/{id}/setup-team", post(setup_team_ep))
         .route("/api/agents", post(create_agent).get(list_agents_ep))
         // Router
         .route("/api/router/accounts", post(add_account).get(list_accounts))
@@ -277,12 +278,31 @@ pub fn build_app(state: AppState) -> Router {
         .route("/ui/router/accounts/{id}/test", post(ui_test_account))
         .route("/ui/projects", post(ui_create_project))
         .route("/ui/projects/{id}/devops", post(ui_devops_project))
+        .route("/ui/projects/{id}/setup-team", post(ui_setup_team))
         .route("/ui/prompts/{id}/approve", post(ui_approve_prompt))
         .route("/ui/prompts/{id}/rollback", post(ui_rollback_prompt))
         // Static (vendored, served locally — no runtime CDN)
         .route("/static/app.css", get(static_css))
         .route("/static/htmx.min.js", get(static_htmx))
         .with_state(state)
+        // Localhost UI: never let the browser heuristically cache pages or
+        // the stylesheet — a stale cached app.css kept the old wrapping
+        // board alive across redeploys.
+        .layer(axum::middleware::from_fn(no_cache))
+}
+
+/// `Cache-Control: no-cache` on every response (pages, static, API): the
+/// UI must always revalidate after a redeploy, never serve stale CSS/HTML.
+async fn no_cache(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut res = next.run(req).await;
+    res.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    res
 }
 
 async fn health(State(state): State<AppState>) -> Json<Value> {
@@ -1175,7 +1195,64 @@ fn create_project_internal(state: &AppState, req: &CreateProjectReq) -> Result<P
         profile: resolve_profile(req, file_profile),
     };
     state.store.put_project(&p).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // Onboarding sets up the project team (spec §5–§6): per-project
+    // Designer/Dev/QA/DevOps/HR roster. The PM is a host-side service.
+    ensure_project_team(state, &p)?;
     Ok(p)
+}
+
+/// Stack name implied by a profile image ("rust" in
+/// `localhost/agent-factory-rust:v1`), for seeded agents' stack_fit.
+fn stack_of_image(image: &str) -> &'static str {
+    for s in ["node", "python", "rust", "go"] {
+        if image.contains(s) {
+            return s;
+        }
+    }
+    "base"
+}
+
+/// Default per-project roster (spec §6): two devs so best-fit assignment
+/// and the one-fresh-retry-with-a-different-dev rule have somewhere to go.
+const TEAM_SEEDS: &[(&str, AgentRole)] = &[
+    ("devops-1", AgentRole::DevOps),
+    ("designer-1", AgentRole::Designer),
+    ("dev-1", AgentRole::Dev),
+    ("dev-2", AgentRole::Dev),
+    ("qa-1", AgentRole::Qa),
+    ("hr-1", AgentRole::Hr),
+];
+
+/// Idempotently create any missing default-team agents for a project.
+/// Existing agents (hand-made or renamed earlier) are never duplicated or
+/// removed; returns the agents created by this call.
+fn ensure_project_team(state: &AppState, project: &Project) -> Result<Vec<Agent>, ApiError> {
+    let stack = stack_of_image(&project.profile.image);
+    let stack_fit: Vec<String> = if stack == "base" {
+        Vec::new()
+    } else {
+        vec![stack.to_string()]
+    };
+    let existing: Vec<Agent> = state.store.list_agents().unwrap_or_default();
+    let mut created = Vec::new();
+    for (name, role) in TEAM_SEEDS {
+        if existing.iter().any(|a| a.project_id == project.id && a.name == *name) {
+            continue;
+        }
+        let agent = Agent {
+            id: Uuid::new_v4().to_string(),
+            name: name.to_string(),
+            role: role.clone(),
+            project_id: project.id.clone(),
+            active: true,
+            tools: Vec::new(),
+            stack_fit: stack_fit.clone(),
+            score: factory_domain::Scorecard { qa_pass_rate: 0.0, tokens_per_success: 0.0, loop_incidents: 0 },
+        };
+        state.store.put_agent(&agent).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        created.push(agent);
+    }
+    Ok(created)
 }
 
 async fn create_project(
@@ -1217,6 +1294,21 @@ async fn confirm_profile_ep(
         p.profile.lint_command = v.to_string();
     }
     state.store.put_project(&p).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(p))
+}
+
+/// Idempotently set up (or top up) a project's default agent team.
+/// Returns the project; created agents show up in GET /api/agents.
+async fn setup_team_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Project>, ApiError> {
+    require_human(&state, &headers)?;
+    let p = state.store.get_project(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "project not found"))?;
+    ensure_project_team(&state, &p)?;
     Ok(Json(p))
 }
 
@@ -1668,7 +1760,18 @@ async fn board_page_ep(
     let projects = state.store.list_projects().map_err(store_err)?;
     let tickets = state.store.list_tickets().map_err(store_err)?;
     let infos = card_infos(&state, &tickets).await;
-    Ok(Html(templates::board_page(&projects, &tickets, &infos)))
+    let agents = state.store.list_agents().map_err(store_err)?;
+    let has_team = !projects.is_empty()
+        && projects.iter().all(|p| {
+            let has = |role: AgentRole| agents.iter().any(|a| a.project_id == p.id && a.role == role && a.active);
+            has(AgentRole::Dev) && has(AgentRole::Qa) && has(AgentRole::Designer) && has(AgentRole::DevOps)
+        });
+    let setup = templates::BoardSetup {
+        has_project: !projects.is_empty(),
+        has_team,
+        has_router_account: state.pool.list_views().iter().any(|a| a.enabled && a.key_configured),
+    };
+    Ok(Html(templates::board_page(&projects, &tickets, &infos, &setup)))
 }
 
 async fn board_partial_ep(
@@ -1698,7 +1801,8 @@ async fn agents_page_ep(
     require_human(&state, &headers)?;
     let agents = state.store.list_agents().map_err(store_err)?;
     let prompts = state.store.list_prompts().map_err(store_err)?;
-    Ok(Html(templates::agents_page(&agents, &prompts)))
+    let projects = state.store.list_projects().map_err(store_err)?;
+    Ok(Html(templates::agents_page(&agents, &prompts, &projects)))
 }
 
 async fn router_page_ep(
@@ -1717,7 +1821,8 @@ async fn projects_page_ep(
 ) -> Result<Html<String>, ApiError> {
     require_human(&state, &headers)?;
     let projects = state.store.list_projects().map_err(store_err)?;
-    Ok(Html(templates::projects_page(&projects)))
+    let agents = state.store.list_agents().map_err(store_err)?;
+    Ok(Html(templates::projects_page(&projects, &agents)))
 }
 
 // ─────────────────────── UI (HTMX form actions) ───────────────────────
@@ -1748,7 +1853,7 @@ async fn ui_create_ticket(
     State(state): State<AppState>,
     headers: HeaderMap,
     Form(form): Form<UiCreateTicketForm>,
-) -> Result<Html<String>, ApiError> {
+) -> Result<(HeaderMap, Html<String>), ApiError> {
     require_human(&state, &headers)?;
     let criteria: Vec<String> = form.criteria.as_deref().unwrap_or("")
         .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
@@ -1763,12 +1868,21 @@ async fn ui_create_ticket(
         acceptance_criteria: Some(criteria),
     };
     match create_ticket_internal(&state, &req) {
-        Ok(_) => board_partial_ep(State(state), headers).await,
+        Ok(ticket) => {
+            // Land the human on the ticket page, straight into the PM's
+            // grilling (spec §4) — not back at a bare board card.
+            let Html(body) = board_partial_ep(State(state), headers).await?;
+            let mut out = HeaderMap::new();
+            if let Ok(v) = format!("/tickets/{}", ticket.id).parse() {
+                out.insert("HX-Redirect", v);
+            }
+            Ok((out, Html(body)))
+        }
         Err(e) => {
             let tickets = state.store.list_tickets().map_err(store_err)?;
             let infos = card_infos(&state, &tickets).await;
             let banner = format!("<p role=\"alert\" class=\"error\">{}</p>", templates::esc(&format!("{:?}", e.1)));
-            Ok(Html(format!("{banner}{}", templates::board_partial(&tickets, &infos))))
+            Ok((HeaderMap::new(), Html(format!("{banner}{}", templates::board_partial(&tickets, &infos)))))
         }
     }
 }
@@ -2009,7 +2123,8 @@ async fn ui_create_project(
     };
     create_project_internal(&state, &req)?;
     let projects = state.store.list_projects().map_err(store_err)?;
-    Ok(Html(templates::projects_main(&projects)))
+    let agents = state.store.list_agents().map_err(store_err)?;
+    Ok(Html(templates::projects_main(&projects, &agents)))
 }
 
 async fn ui_devops_project(
@@ -2027,7 +2142,23 @@ async fn ui_devops_project(
         tokio::spawn(scheduler::run_devops_once(state.clone(), tid));
     }
     let projects = state.store.list_projects().map_err(store_err)?;
-    Ok(Html(templates::projects_main(&projects)))
+    let agents = state.store.list_agents().map_err(store_err)?;
+    Ok(Html(templates::projects_main(&projects, &agents)))
+}
+
+async fn ui_setup_team(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let p = state.store.get_project(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "project not found"))?;
+    ensure_project_team(&state, &p)?;
+    let projects = state.store.list_projects().map_err(store_err)?;
+    let agents = state.store.list_agents().map_err(store_err)?;
+    Ok(Html(templates::projects_main(&projects, &agents)))
 }
 
 async fn prompts_fragment_html(state: &AppState) -> Result<Html<String>, ApiError> {
@@ -2123,6 +2254,38 @@ mod profile_file_tests {
         std::fs::write(dot.join("profile.toml"), "image = [unclosed\n").unwrap();
         let e = load_project_file(dir.to_str().unwrap()).unwrap_err();
         assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_creation_seeds_team_idempotently() {
+        let dir = std::env::temp_dir().join(format!("factory-team-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::state::Config {
+            bind: "127.0.0.1:4319".parse().unwrap(),
+            db_path: dir.join("factory.redb"),
+            keys_path: dir.join("router-keys.json"),
+            container_mode: crate::podman::ContainerMode::Local,
+            agent_bin: std::path::PathBuf::new(),
+            access_token: None,
+            concurrency: 1,
+        };
+        let state = crate::bootstrap(config).expect("bootstrap");
+        let req = CreateProjectReq {
+            name: "self".into(),
+            path: dir.to_string_lossy().into_owned(),
+            image: Some("localhost/agent-factory-rust:v1".into()),
+            test_command: None,
+            lint_command: None,
+        };
+        let p = create_project_internal(&state, &req).expect("create project");
+        let agents = state.store.list_agents().unwrap();
+        assert_eq!(agents.len(), 6, "default team should be seeded on onboarding");
+        assert!(agents.iter().filter(|a| a.role == AgentRole::Dev).all(|a| a.stack_fit == vec!["rust".to_string()]));
+        // Backfill is idempotent: a second setup creates nothing new.
+        let created = ensure_project_team(&state, &p).unwrap();
+        assert!(created.is_empty());
+        assert_eq!(state.store.list_agents().unwrap().len(), 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
