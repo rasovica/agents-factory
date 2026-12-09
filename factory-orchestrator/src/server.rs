@@ -6,12 +6,13 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::path::PathBuf;
 use std::time::Duration;
 
-use axum::extract::{Form, Path, Query, State};
+use axum::extract::{Form, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{Html, IntoResponse, Json};
+use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use chrono::Utc;
@@ -21,8 +22,8 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use factory_domain::{
-    Account, Agent, AgentRole, Design, DesignKind, Priority, Project, Profile, RunEvent,
-    RunEventKind, RunStatus, RunTokenInfo, Size, Stage, StageEvent, Ticket,
+    Account, Agent, AgentRole, ChatKind, ChatMessage, Design, DesignKind, Priority, Project,
+    Profile, RunEvent, RunEventKind, RunStatus, RunTokenInfo, Size, Stage, StageEvent, Ticket,
 };
 use factory_router::{PoolAccount, RouterError};
 
@@ -101,6 +102,103 @@ fn log_human_event(state: &AppState, ticket_id: &str, message: &str, milestone: 
     };
     let _ = state.store.add_event(&ev);
     state.broadcast(ticket_id, &run_id, &format!("Human: {message}"), milestone);
+}
+
+// ─────────────────────── ticket chat ───────────────────────
+// Each ticket is a conversation (spec §4): the PM grill, human
+// messages/examples, and every subagent's spawn/comment/image/finish
+// turns are appended here and broadcast; the history is handed to
+// every agent run as shared context (scheduler FACTORY_TICKET_HISTORY).
+
+const MAX_CHAT_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+fn chat_images_dir(state: &AppState) -> PathBuf {
+    let base = state
+        .config
+        .db_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("chat-images")
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// Validate and persist an uploaded chat image (O(4 MiB), PNG/JPEG/GIF/WebP
+/// by magic bytes — filenames lie). Returns (image_id, mime).
+fn save_chat_image(state: &AppState, ticket_id: &str, bytes: &[u8]) -> Result<(String, String), ApiError> {
+    if bytes.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "image file is empty"));
+    }
+    if bytes.len() > MAX_CHAT_IMAGE_BYTES {
+        return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "image exceeds the 4 MiB chat limit"));
+    }
+    let mime = sniff_image_mime(bytes)
+        .ok_or_else(|| err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "only PNG, JPEG, GIF or WebP images can be attached"))?;
+    let image_id = Uuid::new_v4().to_string();
+    let dir = chat_images_dir(state).join(ticket_id);
+    std::fs::create_dir_all(&dir).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    std::fs::write(dir.join(&image_id), bytes).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok((image_id, mime.to_string()))
+}
+
+fn new_chat_message(
+    ticket_id: &str,
+    author: &str,
+    role: Option<AgentRole>,
+    agent_name: Option<String>,
+    run_id: Option<String>,
+    kind: ChatKind,
+    text: String,
+    image: Option<(String, String)>,
+) -> ChatMessage {
+    let (image_id, image_mime) = match image {
+        Some((id, mime)) => (Some(id), Some(mime)),
+        None => (None, None),
+    };
+    ChatMessage {
+        id: Uuid::new_v4().to_string(),
+        ticket_id: ticket_id.to_string(),
+        author: author.to_string(),
+        role,
+        agent_name,
+        run_id,
+        kind,
+        text,
+        image_id,
+        image_mime,
+        timestamp: Utc::now(),
+    }
+}
+
+/// Append a turn to the ticket chat and broadcast it (milestone: the
+/// ticket page refreshes so spawn/comment/image turns appear live).
+fn post_chat(state: &AppState, msg: ChatMessage) {
+    let _ = state.store.append_chat(&msg);
+    state.broadcast(&msg.ticket_id, msg.run_id.as_deref().unwrap_or(""), &msg.text, true);
+}
+
+fn agent_display_name(state: &AppState, agent_id: &str) -> String {
+    state
+        .store
+        .get_agent(agent_id)
+        .ok()
+        .flatten()
+        .map(|a| a.name)
+        .unwrap_or_else(|| agent_id.to_string())
 }
 
 fn usage_aggregates(state: &AppState) -> (Vec<(String, u64, u64, f64)>, Vec<(String, u64, u64, f64)>, (u64, u64, f64)) {
@@ -221,6 +319,8 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/tickets/{id}/discard", post(discard_ep))
         .route("/api/tickets/{id}/cancel", post(cancel_ep))
         .route("/api/tickets/{id}/note", post(note_ep))
+        .route("/api/tickets/{id}/chat", get(list_chat_ep).post(send_chat_ep))
+        .route("/api/tickets/{id}/triage", post(triage_ep))
         .route("/api/tickets/{id}/human-approve", post(human_approve_ep))
         .route("/api/tickets/{id}/human-discard", post(human_discard_ep))
         .route("/api/tickets/{id}/profile-proposal", post(profile_proposal_ep))
@@ -228,6 +328,8 @@ pub fn build_app(state: AppState) -> Router {
         // Runs (agent, capability-scoped)
         .route("/api/runs/{id}/progress", post(run_progress_ep))
         .route("/api/runs/{id}/comment", post(run_comment_ep))
+        .route("/api/runs/{id}/chat-image", post(run_chat_image_ep))
+        .route("/api/runs/{id}/chat-images/{image_id}", get(run_chat_image_get_ep))
         .route("/api/runs/{id}/block", post(run_block_ep))
         .route("/api/runs/{id}/handoff", post(run_handoff_ep))
         .route("/api/runs/{id}/propose-prompt", post(run_propose_prompt_ep))
@@ -254,6 +356,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/", get(board_page_ep))
         .route("/partials/board", get(board_partial_ep))
         .route("/tickets/{id}", get(ticket_page_ep))
+        .route("/ui/tickets/{id}/images/{image_id}", get(chat_image_ep))
         .route("/agents", get(agents_page_ep))
         .route("/router", get(router_page_ep))
         .route("/projects", get(projects_page_ep))
@@ -279,6 +382,8 @@ pub fn build_app(state: AppState) -> Router {
         .route("/ui/tickets/{id}/discard", post(ui_discard))
         .route("/ui/tickets/{id}/cancel", post(ui_cancel))
         .route("/ui/tickets/{id}/note", post(ui_note))
+        .route("/ui/tickets/{id}/chat", post(ui_chat_send))
+        .route("/ui/tickets/{id}/triage", post(ui_triage))
         .route("/ui/tickets/{id}/human-approve", post(ui_human_approve))
         .route("/ui/tickets/{id}/human-discard", post(ui_human_discard))
         .route("/ui/router/accounts", post(ui_add_account))
@@ -533,9 +638,18 @@ async fn chat_completions(
 // ─────────────────────── ticket actions (shared REST/UI) ───────────────────────
 
 fn do_answer(state: &AppState, ticket: &mut Ticket, question_id: &str, answer: &str) -> Result<(), ApiError> {
+    // Capture the PM's question before applying, so the exchange lands
+    // in the ticket chat (all agents read this history).
+    let qtext = pm::frontier_questions(ticket)
+        .iter()
+        .find(|q| q.id == question_id)
+        .map(|q| q.text.clone())
+        .unwrap_or_else(|| question_id.to_string());
     pm::apply_answer(ticket, question_id, answer)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     state.store.put_ticket(ticket).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    post_chat(state, new_chat_message(&ticket.id, "PM", None, None, None, ChatKind::Message, qtext, None));
+    post_chat(state, new_chat_message(&ticket.id, "You", None, None, None, ChatKind::Message, answer.trim().to_string(), None));
     Ok(())
 }
 
@@ -640,14 +754,109 @@ async fn do_cancel(state: &AppState, ticket: &Ticket) -> Result<(), ApiError> {
     Ok(())
 }
 
-async fn do_note(state: &AppState, ticket: &Ticket, text: &str) -> Result<(), ApiError> {
-    if text.trim().is_empty() {
-        return Err(err(StatusCode::BAD_REQUEST, "note text is required"));
+/// A human chat turn: appended to the ticket conversation and, when
+/// there is text, queued as a steering note for the running agent
+/// (injected at its next step boundary via the control channel).
+async fn do_chat_send(
+    state: &AppState,
+    ticket: &Ticket,
+    text: &str,
+    image: Option<(String, String)>,
+) -> Result<ChatMessage, ApiError> {
+    let text = text.trim();
+    if text.is_empty() && image.is_none() {
+        return Err(err(StatusCode::BAD_REQUEST, "message text or an image is required"));
     }
-    let mut map = state.pending_notes.lock().await;
-    map.insert(ticket.id.clone(), text.to_string());
-    drop(map);
-    log_human_event(state, &ticket.id, "steering note queued for the running agent", false);
+    if !text.is_empty() {
+        let mut map = state.pending_notes.lock().await;
+        map.insert(ticket.id.clone(), text.to_string());
+        drop(map);
+    }
+    let msg = new_chat_message(
+        &ticket.id,
+        "You",
+        None,
+        None,
+        None,
+        ChatKind::Message,
+        text.to_string(),
+        image,
+    );
+    post_chat(state, msg.clone());
+    Ok(msg)
+}
+
+async fn do_note(state: &AppState, ticket: &Ticket, text: &str) -> Result<(), ApiError> {
+    do_chat_send(state, ticket, text, None).await?;
+    Ok(())
+}
+
+fn parse_priority(s: &str) -> Option<Priority> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "low" => Some(Priority::Low),
+        "normal" => Some(Priority::Normal),
+        "high" => Some(Priority::High),
+        "urgent" => Some(Priority::Urgent),
+        _ => None,
+    }
+}
+
+/// Human re-triage (spec §4): the PM estimates size/priority at intake,
+/// but the human may override either on the ticket page at any time.
+/// The change lands in the ticket chat so every agent sees it.
+fn do_triage(
+    state: &AppState,
+    ticket: &mut Ticket,
+    size: Option<&str>,
+    priority: Option<&str>,
+) -> Result<(), ApiError> {
+    let mut changes: Vec<String> = Vec::new();
+    if let Some(s) = size.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = Size::parse(s)
+            .ok_or_else(|| err(StatusCode::BAD_REQUEST, "size must be S, M or L"))?;
+        if parsed != ticket.size {
+            changes.push(format!(
+                "size {} → {}",
+                templates::size_label(&ticket.size),
+                templates::size_label(&parsed)
+            ));
+            ticket.size = parsed;
+        }
+    }
+    if let Some(p) = priority.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = parse_priority(p).ok_or_else(|| {
+            err(StatusCode::BAD_REQUEST, "priority must be Low, Normal, High or Urgent")
+        })?;
+        if parsed != ticket.priority {
+            changes.push(format!(
+                "priority {} → {}",
+                templates::priority_label(&ticket.priority),
+                templates::priority_label(&parsed)
+            ));
+            ticket.priority = parsed;
+        }
+    }
+    if changes.is_empty() {
+        return Ok(());
+    }
+    ticket.updated_at = Utc::now();
+    state
+        .store
+        .put_ticket(ticket)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    post_chat(
+        state,
+        new_chat_message(
+            &ticket.id,
+            "You",
+            None,
+            None,
+            None,
+            ChatKind::Message,
+            format!("Re-triaged: {}.", changes.join(", ")),
+            None,
+        ),
+    );
     Ok(())
 }
 
@@ -940,6 +1149,45 @@ async fn note_ep(
     Ok(Json(t))
 }
 
+async fn list_chat_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ChatMessage>>, ApiError> {
+    require_human(&state, &headers)?;
+    let _ = load_ticket(&state, &id)?;
+    Ok(Json(state.store.chat_for_ticket(&id).map_err(store_err)?))
+}
+
+async fn send_chat_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<NoteReq>,
+) -> Result<Json<ChatMessage>, ApiError> {
+    require_human(&state, &headers)?;
+    let t = load_ticket(&state, &id)?;
+    Ok(Json(do_chat_send(&state, &t, &req.text, None).await?))
+}
+
+#[derive(Deserialize)]
+struct TriageReq {
+    size: Option<String>,
+    priority: Option<String>,
+}
+
+async fn triage_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<TriageReq>,
+) -> Result<Json<Ticket>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_triage(&state, &mut t, req.size.as_deref(), req.priority.as_deref())?;
+    Ok(Json(t))
+}
+
 async fn human_approve_ep(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Ticket>, ApiError> {
     require_human(&state, &headers)?;
     let mut t = load_ticket(&state, &id)?;
@@ -1063,7 +1311,104 @@ async fn run_comment_ep(
         return Err(err(StatusCode::BAD_REQUEST, "comment text is required"));
     }
     record_run_event(&state, &run, RunEventKind::StepCompleted, &format!("Comment: {text}"), false);
+    // Agent comments are chat turns — visible to the human and fed
+    // back into every later run's history.
+    let name = agent_display_name(&state, &run.agent_id);
+    post_chat(
+        &state,
+        new_chat_message(
+            &run.ticket_id,
+            &name,
+            Some(run.role.clone()),
+            Some(name.clone()),
+            Some(run.id.clone()),
+            ChatKind::Message,
+            text.trim().to_string(),
+            None,
+        ),
+    );
     Ok(Json(json!({"ok": true})))
+}
+
+/// Agent proof-of-work: a running subagent attaches an image (QA
+/// screenshot, rendered output, …) to the ticket chat. Run-token
+/// scoped; the file is stored host-side and linked from the message.
+async fn run_chat_image_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    mut mp: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    let (run, _info) = authorized_run(&state, &headers, &id, "run:comment")?;
+    let mut caption = String::new();
+    let mut image_bytes: Option<Vec<u8>> = None;
+    while let Some(field) = mp
+        .next_field()
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?
+    {
+        match field.name() {
+            Some("caption") => caption = field.text().await.unwrap_or_default(),
+            Some("file") | Some("image") => {
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+                if !bytes.is_empty() {
+                    image_bytes = Some(bytes.to_vec());
+                }
+            }
+            _ => {}
+        }
+    }
+    let bytes = image_bytes.ok_or_else(|| err(StatusCode::BAD_REQUEST, "image file is required"))?;
+    let (image_id, mime) = save_chat_image(&state, &run.ticket_id, &bytes)?;
+    let name = agent_display_name(&state, &run.agent_id);
+    post_chat(
+        &state,
+        new_chat_message(
+            &run.ticket_id,
+            &name,
+            Some(run.role.clone()),
+            Some(name.clone()),
+            Some(run.id.clone()),
+            ChatKind::Message,
+            caption.trim().to_string(),
+            Some((image_id.clone(), mime)),
+        ),
+    );
+    Ok(Json(json!({"ok": true, "image_id": image_id})))
+}
+
+/// Agent fetch: download an image attached to this run's ticket chat
+/// (e.g. the human's example mockup) into the worktree. Run-token
+/// scoped to the owning ticket; the id must exist in that chat.
+async fn run_chat_image_get_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((run_id, image_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let (run, _info) = authorized_run(&state, &headers, &run_id, "chat")?;
+    if image_id.is_empty()
+        || image_id.contains('/')
+        || image_id.contains('\\')
+        || image_id.contains("..")
+    {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid image id"));
+    }
+    let chat = state.store.chat_for_ticket(&run.ticket_id).map_err(store_err)?;
+    let mime = chat
+        .iter()
+        .find(|m| m.image_id.as_deref() == Some(image_id.as_str()))
+        .and_then(|m| m.image_mime.clone())
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "image not found"))?;
+    let path = chat_images_dir(&state).join(&run.ticket_id).join(&image_id);
+    let bytes = std::fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "image not found"))?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, mime)
+        .body(axum::body::Body::from(bytes))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?)
 }
 
 async fn run_block_ep(
@@ -1798,6 +2143,52 @@ async fn ticket_page_data(state: &AppState, id: &str) -> Result<templates::Ticke
         let g = state.paused.lock().await;
         g.contains(&ticket.id)
     };
+    // Ticket chat (the conversation every agent reads) + per-run
+    // detail for the clickable subagent cards.
+    let chat = state.store.chat_for_ticket(id).map_err(store_err)?;
+    let mut subagents: HashMap<String, templates::SubagentView> = HashMap::new();
+    for r in &runs {
+        let name = state
+            .store
+            .get_agent(&r.agent_id)
+            .ok()
+            .flatten()
+            .map(|a| a.name)
+            .unwrap_or_else(|| r.agent_id.clone());
+        let run_events: Vec<&RunEvent> = events.iter().filter(|e| e.run_id == r.id).collect();
+        let last_action = run_events.last().map(|e| e.message.clone()).unwrap_or_default();
+        let recent: Vec<String> = run_events
+            .iter()
+            .rev()
+            .take(8)
+            .rev()
+            .map(|e| format!("{} {}", e.timestamp.format("%H:%M:%S"), e.message))
+            .collect();
+        let status_label = match r.status {
+            RunStatus::Pending => "queued",
+            RunStatus::Running => "working now",
+            RunStatus::Succeeded => "finished",
+            RunStatus::Failed => "failed",
+            RunStatus::Blocked => "blocked",
+        };
+        subagents.insert(
+            r.id.clone(),
+            templates::SubagentView {
+                run_id: r.id.clone(),
+                role_label: r.role.label().to_string(),
+                agent_name: name,
+                status_label: status_label.to_string(),
+                steps_used: r.steps,
+                steps_max: budget.default_steps,
+                tokens_used: r.input_tokens + r.output_tokens,
+                tokens_max: budget.default_tokens,
+                started_label: r.started_at.format("%H:%M:%S").to_string(),
+                elapsed_label: elapsed_label(r),
+                last_action,
+                recent,
+            },
+        );
+    }
     Ok(templates::TicketPageData {
         questions: pm::frontier_questions(&ticket).into_iter().map(|q| templates::QuestionView {
             id: q.id, text: q.text, recommended: q.recommended, field: q.field,
@@ -1821,6 +2212,8 @@ async fn ticket_page_data(state: &AppState, id: &str) -> Result<templates::Ticke
         blocked_reason,
         paused,
         profile_proposal,
+        chat,
+        subagents,
     })
 }
 
@@ -1874,6 +2267,30 @@ async fn ticket_page_ep(
     require_human(&state, &headers)?;
     let data = ticket_page_data(&state, &id).await?;
     Ok(Html(templates::ticket_page(&data)))
+}
+
+/// Serve a chat-attached image (browser <img> tags can't send bearer
+/// tokens, so this follows the page rule: loopback/human gate only).
+async fn chat_image_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((ticket_id, image_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    require_human(&state, &headers)?;
+    let chat = state.store.chat_for_ticket(&ticket_id).map_err(store_err)?;
+    let mime = chat
+        .iter()
+        .find(|m| m.image_id.as_deref() == Some(image_id.as_str()))
+        .and_then(|m| m.image_mime.clone())
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "image not found"))?;
+    let path = chat_images_dir(&state).join(&ticket_id).join(&image_id);
+    let bytes = std::fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "image not found"))?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, mime)
+        .header(axum::http::header::CACHE_CONTROL, "private, max-age=31536000, immutable")
+        .body(axum::body::Body::from(bytes))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?)
 }
 
 async fn agents_page_ep(
@@ -2039,10 +2456,9 @@ struct UiPmStartForm {
     title: String,
     project_id: String,
     description: Option<String>,
-    criteria: Option<String>,
-    constraints: Option<String>,
-    size: Option<String>,
-    priority: Option<String>,
+    /// Free-text hint for the PM's estimate ("customer is waiting") —
+    /// the human never picks size/priority themselves.
+    hint: Option<String>,
 }
 
 async fn ui_pm_chat_start(
@@ -2057,35 +2473,33 @@ async fn ui_pm_chat_start(
         let data = pm_chat_data(&state, None, Some("Title and project are required.".into())).await;
         return Ok(Html(templates::pm_chat_main(&data)));
     }
-    let size = match form.size.as_deref().map(Size::parse).unwrap_or(Some(Size::M)) {
-        Some(s) => s,
-        None => {
-            let data = pm_chat_data(&state, None, Some("Size must be S, M or L.".into())).await;
-            return Ok(Html(templates::pm_chat_main(&data)));
-        }
-    };
-    let priority = match form.priority.as_deref() {
-        Some("Low") => Priority::Low,
-        Some("High") => Priority::High,
-        Some("Urgent") => Priority::Urgent,
-        _ => Priority::Normal,
-    };
-    let mut ticket = Ticket::new(Uuid::new_v4().to_string(), title, project_id, size, priority);
+    // The PM estimates: placeholders first, then its own call from the
+    // brief + hint + the project's existing tickets (spec §4). The
+    // human can re-triage later on the ticket page.
+    let mut ticket = Ticket::new(Uuid::new_v4().to_string(), title, project_id, Size::M, Priority::Normal);
     let mut history: Vec<state::ChatTurn> = Vec::new();
-    // Pre-filled fields count as answered (identical PM logic to the
-    // ticket page) and open the chat as the first exchange.
     if let Some(d) = non_empty(&form.description) {
         let _ = pm::apply_answer(&mut ticket, "q-description", &d);
         history.push(state::ChatTurn::You(format!("Description: {d}")));
     }
-    if let Some(c) = non_empty(&form.criteria) {
-        let _ = pm::apply_answer(&mut ticket, "q-criteria", &c);
-        history.push(state::ChatTurn::You(format!("Acceptance criteria: {c}")));
+    let hint = non_empty(&form.hint).unwrap_or_default();
+    if !hint.is_empty() {
+        history.push(state::ChatTurn::You(format!("Hint for the PM: {hint}")));
     }
-    if let Some(c) = non_empty(&form.constraints) {
-        let _ = pm::apply_answer(&mut ticket, "q-constraints", &c);
-        history.push(state::ChatTurn::You(format!("Constraints: {c}")));
-    }
+    let project_tickets: Vec<Ticket> = state
+        .store
+        .list_tickets()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.project_id == ticket.project_id)
+        .collect();
+    let est = pm::estimate(&ticket, &project_tickets, &hint);
+    ticket.size = est.size;
+    ticket.priority = est.priority;
+    history.push(state::ChatTurn::Pm(format!(
+        "{est} You can re-triage size/priority on the ticket page any time.",
+        est = est.why
+    )));
     pm::refresh_checklist(&mut ticket);
     let id = ticket.id.clone();
     state
@@ -2143,16 +2557,18 @@ async fn ui_pm_chat_answer(
 /// GrillComplete twice (Intake -> NeedsGrilling -> DesignPending),
 /// exactly like the ticket-page handoff. Failures keep the draft alive.
 async fn finalize_pm_draft(state: &AppState, id: &str) -> Result<Ticket, ApiError> {
-    let mut ticket = {
+    let (mut ticket, history) = {
         let drafts = state.pm_drafts.lock().await;
-        drafts.get(id).map(|d| d.ticket.clone())
-    }
-    .ok_or_else(|| {
-        err(
-            StatusCode::NOT_FOUND,
-            "grill draft not found (the factory may have restarted)",
-        )
-    })?;
+        match drafts.get(id) {
+            Some(d) => (d.ticket.clone(), d.history.clone()),
+            None => {
+                return Err(err(
+                    StatusCode::NOT_FOUND,
+                    "grill draft not found (the factory may have restarted)",
+                ))
+            }
+        }
+    };
     pm::refresh_checklist(&mut ticket);
     if !ticket.can_handoff() {
         return Err(err(
@@ -2162,6 +2578,34 @@ async fn finalize_pm_draft(state: &AppState, id: &str) -> Result<Ticket, ApiErro
     }
     do_grill_complete(state, &mut ticket)?;
     state.pm_drafts.lock().await.remove(id);
+    // The grill IS the opening of the ticket's chat: seed it so every
+    // agent (and the human, on the ticket page) sees the full exchange.
+    let seed: Vec<ChatMessage> = history
+        .iter()
+        .map(|turn| match turn {
+            state::ChatTurn::Pm(text) => new_chat_message(
+                &ticket.id,
+                "PM",
+                None,
+                None,
+                None,
+                ChatKind::Message,
+                text.clone(),
+                None,
+            ),
+            state::ChatTurn::You(text) => new_chat_message(
+                &ticket.id,
+                "You",
+                None,
+                None,
+                None,
+                ChatKind::Message,
+                text.clone(),
+                None,
+            ),
+        })
+        .collect();
+    let _ = state.store.append_chat_many(&ticket.id, &seed);
     state.broadcast(&ticket.id, "", "ticket created via PM chat", true);
     Ok(ticket)
 }
@@ -2397,6 +2841,68 @@ async fn ui_note(
     require_human(&state, &headers)?;
     let t = load_ticket(&state, &id)?;
     do_note(&state, &t, &form.text).await?;
+    ticket_main_html(&state, &id).await
+}
+
+/// Ticket-chat composer: text plus an optional example image (mockup,
+/// screenshot, …). The image is stored host-side; the message joins
+/// the shared history every agent reads, and text steers any running
+/// agent at its next step boundary.
+async fn ui_chat_send(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    mut mp: Multipart,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let ticket = load_ticket(&state, &id)?;
+    let mut text = String::new();
+    let mut image_bytes: Option<Vec<u8>> = None;
+    while let Some(field) = mp
+        .next_field()
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?
+    {
+        match field.name() {
+            Some("text") => text = field.text().await.unwrap_or_default(),
+            Some("image") => {
+                let has_file = field.file_name().map(|n| !n.is_empty()).unwrap_or(false);
+                if has_file {
+                    let bytes = field
+                        .bytes()
+                        .await
+                        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+                    if !bytes.is_empty() {
+                        image_bytes = Some(bytes.to_vec());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let image = match image_bytes {
+        Some(b) => Some(save_chat_image(&state, &id, &b)?),
+        None => None,
+    };
+    do_chat_send(&state, &ticket, &text, image).await?;
+    ticket_main_html(&state, &id).await
+}
+
+#[derive(Deserialize)]
+struct UiTriageForm {
+    size: Option<String>,
+    priority: Option<String>,
+}
+
+async fn ui_triage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<UiTriageForm>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_triage(&state, &mut t, form.size.as_deref(), form.priority.as_deref())?;
     ticket_main_html(&state, &id).await
 }
 
@@ -2799,8 +3305,9 @@ mod profile_file_tests {
             .unwrap()
             .to_string();
 
-        // Start a grill with just a title: the PM asks the rest.
-        let form = format!("title=Export+button&project_id={project_id}&size=M&priority=Normal");
+        // Start a grill: title + rough description + a hint. No
+        // size/priority/criteria form — the PM estimates and proposes.
+        let form = format!("title=Export+button&project_id={project_id}&description=Export+button+downloads+a+CSV&hint=customer+is+waiting");
         let res = app
             .clone()
             .oneshot(
@@ -2817,6 +3324,11 @@ mod profile_file_tests {
         let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let html = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(html.contains("Send answer"), "first PM question must be asked");
+        // The PM made its own estimate from the hint, in chat — the
+        // human was never asked to pick size or priority.
+        assert!(html.contains("priority High"), "PM estimate bubble must name its call: {html}");
+        assert!(!html.contains("name=\"size\""), "no human size picker: {html}");
+        assert!(!html.contains("name=\"priority\""), "no human priority picker: {html}");
         let draft_id = html
             .split("/ui/pm-chat/")
             .nth(1)
@@ -2915,6 +3427,182 @@ mod profile_file_tests {
         assert_eq!(ticket.stage, Stage::DesignPending);
         assert_eq!(ticket.acceptance_criteria.len(), 2);
         assert!(ticket.pm_checklist_met);
+        // PM-estimated triage persisted (hint \"customer is waiting\" -> High).
+        assert_eq!(ticket.priority, Priority::High);
+        assert_eq!(ticket.size, Size::M);
+        // The grill seeded the ticket chat: hint + estimate are history.
+        let chat = store.chat_for_ticket(&draft_id).unwrap();
+        assert!(
+            chat.iter().any(|m| m.author == "PM" && m.text.contains("priority High")),
+            "estimate must be in ticket chat: {chat:?}"
+        );
+        assert!(
+            chat.iter().any(|m| m.author == "You" && m.text.contains("customer is waiting")),
+            "human hint must be in ticket chat: {chat:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ticket_chat_triage_and_images() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!("factory-test-chat-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::state::Config {
+            bind: "127.0.0.1:4319".parse().unwrap(),
+            db_path: dir.join("factory.redb"),
+            keys_path: dir.join("router-keys.json"),
+            container_mode: crate::podman::ContainerMode::Local,
+            agent_bin: std::path::PathBuf::new(),
+            access_token: None,
+            concurrency: 1,
+        };
+        let state = crate::bootstrap(config).expect("bootstrap");
+        let store = state.store.clone();
+        let app = build_app(state);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"proj","path":"/tmp/proj"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let project_id = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let ticket = Ticket::new("t-chat", "Export button", &project_id, Size::M, Priority::Normal);
+        store.put_ticket(&ticket).unwrap();
+
+        // Human re-triage on the ticket page (API here): PM estimate overridden.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tickets/t-chat/triage")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"size":"L","priority":"Urgent"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let t = store.get_ticket("t-chat").unwrap().expect("ticket");
+        assert_eq!(t.size, Size::L);
+        assert_eq!(t.priority, Priority::Urgent);
+        let chat = store.chat_for_ticket("t-chat").unwrap();
+        assert!(chat.iter().any(|m| m.text.contains("Re-triaged")), "re-triage must hit chat: {chat:?}");
+
+        // Human sends a chat message with an example image attached.
+        let mut png = vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(b"factory-test-png-payload");
+        let boundary = "TESTBOUNDARY";
+        let mut body: Vec<u8> = Vec::new();
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\nlook at this mockup\r\n").as_bytes(),
+        );
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"mock.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(&png);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/ui/tickets/t-chat/chat")
+                    .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // The message + image are in the ticket chat (API view).
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/tickets/t-chat/chat")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let msgs: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+        let with_image = msgs
+            .iter()
+            .find(|m| m.get("image_id").and_then(|v| v.as_str()).is_some())
+            .expect("chat message carrying an image");
+        assert!(with_image["text"].as_str().unwrap().contains("look at this mockup"));
+        let image_id = with_image["image_id"].as_str().unwrap().to_string();
+
+        // ...and the image itself serves for the <img> in the chat.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/ui/tickets/t-chat/images/{image_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let ct = res.headers().get("content-type").unwrap().to_str().unwrap().to_string();
+        assert!(ct.contains("image/png"), "served mime: {ct}");
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        assert!(bytes.starts_with(&png[..8]), "served bytes must be the uploaded PNG");
+
+        // A running subagent can fetch the human's example with its run token.
+        let plain = crate::tokens::generate_token();
+        let run = factory_domain::Run {
+            id: "run-chat-1".into(),
+            ticket_id: "t-chat".into(),
+            role: AgentRole::Qa,
+            agent_id: "qa-1".into(),
+            token_hash: crate::tokens::hash_token(&plain),
+            status: RunStatus::Running,
+            steps: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost: 0.0,
+            started_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.put_run(&run).unwrap();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/runs/run-chat-1/chat-images/{image_id}"))
+                    .header("authorization", format!("Bearer {plain}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "agent fetch of human example");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

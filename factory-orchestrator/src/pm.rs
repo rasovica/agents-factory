@@ -7,6 +7,12 @@
 //! chat and the PM decides whether the ticket may be created with missing
 //! detail (waived checklist items are recorded on the ticket). The human
 //! can never bypass the PM.
+//!
+//! The human never fills in size/priority/constraints/criteria forms:
+//! the PM holds the project context (its tickets and priorities) and
+//! estimates size and priority itself, then proposes constraints and
+//! testable criteria for confirmation. The human may re-triage size or
+//! priority on the ticket page afterwards.
 //! It classifies design need *with human confirmation*:
 //!   UI/visual           -> full Designer
 //!   complex backend     -> lightweight technical-spec Designer
@@ -14,7 +20,82 @@
 
 use serde::{Deserialize, Serialize};
 
-use factory_domain::{DesignKind, Ticket};
+use factory_domain::{DesignKind, Priority, Size, Stage, Ticket};
+
+/// The PM's own triage call for a new ticket: the human never estimates
+/// size/priority on a form — the PM reads the title/description (plus an
+/// optional hint) against the project's existing tickets and puts a
+/// number on it. The human can re-triage on the ticket page afterwards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Estimate {
+    pub size: Size,
+    pub priority: Priority,
+    /// One-sentence justification, shown to the human in the PM chat.
+    pub why: String,
+}
+
+/// Estimate size + priority for a fresh ticket from its text, an
+/// optional human hint ("customer is waiting"), and the project's
+/// current tickets (the PM holds that context so the human doesn't
+/// have to). Deterministic heuristics — no model call, no surprise.
+pub fn estimate(ticket: &Ticket, project_tickets: &[Ticket], hint: &str) -> Estimate {
+    let hay = format!("{} {}", ticket.title, ticket.description).to_ascii_lowercase();
+    let hint_l = hint.to_ascii_lowercase();
+    let combined = format!("{hay} {hint_l}");
+
+    // ── size ──
+    let large_words = [
+        "redesign", "migrat", "rewrite", "platform", "end-to-end", "end to end",
+        "all pages", "whole app", "from scratch", "overhaul",
+    ];
+    let small_words = [
+        "typo", "label", "rename", "one line", "one-line", "css", "icon",
+        "spelling", "cosmetic", "colour", "color change",
+    ];
+    let desc_len = ticket.description.chars().count();
+    let n_criteria = ticket.acceptance_criteria.len();
+    let (size, size_why) = if large_words.iter().any(|w| hay.contains(w)) {
+        (Size::L, "the wording sounds like multi-area work")
+    } else if small_words.iter().any(|w| hay.contains(w)) && n_criteria < 4 {
+        (Size::S, "it reads like a small, contained change")
+    } else if desc_len > 600 || n_criteria >= 5 {
+        (Size::L, "the brief is detailed enough that this is probably several steps")
+    } else if desc_len > 80 || n_criteria >= 2 {
+        (Size::M, "it looks like a normal, contained change")
+    } else {
+        (Size::M, "nothing suggests it's tiny or huge yet — M is the safe middle")
+    };
+
+    // ── priority ──
+    let urgent_words = [
+        "urgent", "outage", "data loss", "data-loss", "security breach",
+        "cannot log in", "can't log in", "blocker", "production is down",
+    ];
+    let high_words = [
+        "broken", "failing", "customer is waiting", "customer waiting",
+        "asap", "as soon as possible", "important",
+    ];
+    let open: Vec<&Ticket> = project_tickets
+        .iter()
+        .filter(|t| t.id != ticket.id && t.stage != Stage::Done)
+        .collect();
+    let open_urgent = open.iter().filter(|t| t.priority == Priority::Urgent).count();
+    let (priority, prio_why) = if urgent_words.iter().any(|w| combined.contains(w)) {
+        (Priority::Urgent, "the wording says something is on fire")
+    } else if high_words.iter().any(|w| combined.contains(w)) {
+        (Priority::High, "it sounds user-visible or time-sensitive")
+    } else if open_urgent > 0 {
+        (
+            Priority::Normal,
+            "this project already has urgent work queued ahead of it",
+        )
+    } else {
+        (Priority::Normal, "nothing suggests it should jump the queue")
+    };
+
+    let why = format!("I'll call it size {size:?}, priority {priority:?}: {size_why}, and {prio_why}.");
+    Estimate { size, priority, why }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Question {
@@ -285,6 +366,41 @@ mod tests {
         assert!(recorded.contains("PM-approved skip"), "recorded text must name the PM: {recorded}");
         assert!(recorded.contains("testable acceptance criteria"));
         assert!(recorded.contains(case));
+    }
+
+    #[test]
+    fn pm_estimates_size_and_priority_itself() {
+        // The human never estimates: vague brief -> safe M/Normal.
+        let mut t = draft();
+        let e = estimate(&t, &[], "");
+        assert_eq!(e.size, Size::M);
+        assert_eq!(e.priority, Priority::Normal);
+        assert!(e.why.contains("size M"), "why must name the call: {}", e.why);
+
+        // Tiny wording -> S.
+        t.title = "Fix typo in footer label".into();
+        let e = estimate(&t, &[], "");
+        assert_eq!(e.size, Size::S, "{e:?}");
+
+        // Big wording -> L.
+        t.title = "Redesign the whole app".into();
+        let e = estimate(&t, &[], "");
+        assert_eq!(e.size, Size::L, "{e:?}");
+
+        // Hint moves priority, not the human's form fields.
+        t.title = "Add export button".into();
+        let e = estimate(&t, &[], "customer is waiting on this");
+        assert_eq!(e.priority, Priority::High, "{e:?}");
+        let e = estimate(&t, &[], "production outage, urgent");
+        assert_eq!(e.priority, Priority::Urgent, "{e:?}");
+
+        // Project context: existing urgent work queues ahead.
+        let mut other = draft();
+        other.id = "t-2".into();
+        other.priority = Priority::Urgent;
+        let e = estimate(&t, &[other], "");
+        assert_eq!(e.priority, Priority::Normal, "{e:?}");
+        assert!(e.why.contains("already has urgent"), "PM must cite project context: {}", e.why);
     }
 
     #[test]

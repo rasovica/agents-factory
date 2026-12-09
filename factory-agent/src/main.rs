@@ -41,6 +41,7 @@ struct Config {
     lint_command: String,
     human_notes: String,
     prompt_override: String,
+    ticket_history: String,
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -87,6 +88,7 @@ fn parse_args() -> Result<Config, String> {
         lint_command: env("FACTORY_LINT_COMMAND").unwrap_or_default(),
         human_notes: env("FACTORY_HUMAN_NOTES").unwrap_or_default(),
         prompt_override: env("FACTORY_PROMPT_OVERRIDE").unwrap_or_default(),
+        ticket_history: env("FACTORY_TICKET_HISTORY").unwrap_or_default(),
     })
 }
 
@@ -97,14 +99,17 @@ fn tools_for_role(role: &str) -> Vec<&'static str> {
         "dev" => vec![
             "list_files", "read_file", "write_file", "edit_file", "bash",
             "kanban_progress", "kanban_comment", "kanban_block", "kanban_handoff",
+            "kanban_attach_image", "kanban_fetch_image",
         ],
         "qa" => vec![
             "list_files", "read_file", "bash", "submit_report",
             "kanban_progress", "kanban_comment", "kanban_block", "kanban_handoff",
+            "kanban_attach_image", "kanban_fetch_image",
         ],
         "designer" => vec![
             "list_files", "read_file", "submit_design",
             "kanban_progress", "kanban_comment", "kanban_block",
+            "kanban_attach_image", "kanban_fetch_image",
         ],
         "devops" => vec![
             "list_files", "read_file", "bash", "submit_profile",
@@ -128,6 +133,8 @@ fn tool_schemas(role: &str) -> Vec<Value> {
         json!({"type":"function","function":{"name":"bash","description":"Run an allowlisted command (profile test/lint, or read-only git).","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}),
         json!({"type":"function","function":{"name":"kanban_progress","description":"Report progress to the board (current action).","parameters":{"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}}}),
         json!({"type":"function","function":{"name":"kanban_comment","description":"Post a comment on the ticket.","parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}}),
+        json!({"type":"function","function":{"name":"kanban_attach_image","description":"Attach an image file from the worktree to the ticket chat (e.g. QA screenshot proof-of-work, a rendered mock). PNG/JPEG/GIF/WebP, max 4 MiB.","parameters":{"type":"object","properties":{"path":{"type":"string"},"caption":{"type":"string"}},"required":["path"]}}}),
+        json!({"type":"function","function":{"name":"kanban_fetch_image","description":"Download an image attached to the ticket chat (listed in the ticket history as [image: id], e.g. the human's example mockup) into the worktree and return its path.","parameters":{"type":"object","properties":{"image_id":{"type":"string"}},"required":["image_id"]}}}),
         json!({"type":"function","function":{"name":"kanban_block","description":"Stop and block the ticket with a reason.","parameters":{"type":"object","properties":{"reason":{"type":"string"}},"required":["reason"]}}}),
         json!({"type":"function","function":{"name":"kanban_handoff","description":"Hand off: Dev submits work for QA; QA submits verification.","parameters":{"type":"object","properties":{"summary":{"type":"string"},"passed":{"type":"boolean"}},"required":["summary"]}}}),
         json!({"type":"function","function":{"name":"submit_report","description":"QA: submit per-criterion verification report with evidence.","parameters":{"type":"object","properties":{"passed":{"type":"boolean"},"report":{"type":"string"},"criteria":{"type":"array","items":{"type":"object","properties":{"criterion":{"type":"string"},"passed":{"type":"boolean"},"evidence":{"type":"string"}},"required":["criterion","passed","evidence"]}}},"required":["passed","report"]}}}),
@@ -148,9 +155,9 @@ fn tool_schemas(role: &str) -> Vec<Value> {
 
 fn system_prompt(cfg: &Config, ticket: &Value) -> String {
     let role_blurb = match cfg.role.as_str() {
-        "dev" => "You are a Dev agent. Implement the ticket in the worktree. Write/edit files, run the test command, then call kanban_handoff with a summary. Never read .env or key files.",
-        "qa" => "You are a QA agent, independent from Dev. Verify EACH acceptance criterion with evidence (run the test command, read files). You must never write code. Finish by calling submit_report with per-criterion results.",
-        "designer" => "You are a Designer agent. Produce a testable design spec and call submit_design. Do not write code files.",
+        "dev" => "You are a Dev agent. Implement the ticket in the worktree. Write/edit files, run the test command, then call kanban_handoff with a summary. Never read .env or key files. Images the human attached are listed in the ticket history as [image: id] — download them with kanban_fetch_image; share proof-of-work with kanban_attach_image.",
+        "qa" => "You are a QA agent, independent from Dev. Verify EACH acceptance criterion with evidence (run the test command, read files). You must never write code. Attach screenshots or rendered output as proof-of-work with kanban_attach_image. Finish by calling submit_report with per-criterion results.",
+        "designer" => "You are a Designer agent. Produce a testable design spec and call submit_design. Do not write code files. Fetch the human's example images with kanban_fetch_image and attach your mock/visual proof with kanban_attach_image.",
         "devops" => "You are a DevOps agent. Inspect the repo shape and call submit_profile with the stack image and test/lint commands.",
         "hr" => "You are the HR reviewer. Analyse agent performance notes and call propose_prompt only with evidence-based rewrites.",
         _ => "You are an agent. Use kanban tools to report progress.",
@@ -165,6 +172,10 @@ fn system_prompt(cfg: &Config, ticket: &Value) -> String {
     }
     if !cfg.prompt_override.trim().is_empty() {
         notes.push_str(&format!("\nApproved persona override (HR proposal, human-approved):\n{}\n", cfg.prompt_override));
+    }
+    // Shared ticket chat (spec §4): everyone works from the same thread.
+    if !cfg.ticket_history.trim().is_empty() {
+        notes.push_str(&format!("\n{}\n", cfg.ticket_history.trim()));
     }
     format!(
         "{role_blurb}\nTicket: {}\n{}: {}\nDescription: {}\nConstraints: {}\nNon-goals: {}\nAcceptance criteria (verify each, with evidence): {}\nWorktree: {}\nBudget: {} steps max.{notes}",
@@ -261,6 +272,97 @@ impl Client {
             .map_err(|e| format!("post {suffix}: {e}"))?;
         let text = resp.text().await.map_err(|e| e.to_string())?;
         Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text})))
+    }
+
+    /// Attach a worktree image to the ticket chat (proof-of-work).
+    async fn attach_image(&self, cfg: &Config, path: &str, caption: &str) -> Result<String, String> {
+        if secrets::is_secret_file(path) {
+            return Err("refusing to attach a secret/credential file".into());
+        }
+        let full = resolve_in_worktree(&cfg.worktree, path)?;
+        let bytes = std::fs::read(&full).map_err(|e| format!("read image: {e}"))?;
+        if bytes.is_empty() {
+            return Err("image file is empty".into());
+        }
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err("image exceeds the 4 MiB chat limit".into());
+        }
+        let file_name = full
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "image.png".into());
+        let part = reqwest::multipart::Part::bytes(bytes)
+            .file_name(file_name)
+            .mime_str("application/octet-stream")
+            .map_err(|e| e.to_string())?;
+        let form = reqwest::multipart::Form::new()
+            .part("file", part)
+            .text("caption", caption.to_string());
+        let url = format!("{}/api/runs/{}/chat-image", self.cfg.api_base, self.cfg.run_id);
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.cfg.token)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| format!("attach image transport: {e}"))?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            return Err(format!("attach image failed ({status}): {text}"));
+        }
+        let v: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+        Ok(v.get("image_id").and_then(|x| x.as_str()).unwrap_or("?").to_string())
+    }
+
+    /// Fetch a chat-attached image (human example) into the worktree.
+    async fn fetch_image(&self, cfg: &Config, image_id: &str) -> Result<String, String> {
+        if image_id.is_empty()
+            || image_id.contains('/')
+            || image_id.contains('\\')
+            || image_id.contains("..")
+        {
+            return Err("invalid image id".into());
+        }
+        let url = format!(
+            "{}/api/runs/{}/chat-images/{}",
+            self.cfg.api_base, self.cfg.run_id, image_id
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.cfg.token)
+            .send()
+            .await
+            .map_err(|e| format!("fetch image transport: {e}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("fetch image failed ({status})"));
+        }
+        let mime = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("image/png")
+            .to_string();
+        let ext = if mime.contains("jpeg") {
+            "jpg"
+        } else if mime.contains("gif") {
+            "gif"
+        } else if mime.contains("webp") {
+            "webp"
+        } else {
+            "png"
+        };
+        let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+        let rel = format!(".factory-chat/{image_id}.{ext}");
+        let full = resolve_in_worktree(&cfg.worktree, &rel)?;
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&full, &bytes).map_err(|e| format!("write image: {e}"))?;
+        Ok(rel)
     }
 
     async fn post_ticket(&self, suffix: &str, body: Value) -> Result<Value, String> {
@@ -515,6 +617,23 @@ async fn execute_tool(
             let _ = client.post_run("comment", json!({"text": text})).await;
             ToolOutcome::Result("comment posted".into())
         }
+        "kanban_attach_image" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let caption = args.get("caption").and_then(|v| v.as_str()).unwrap_or("");
+            match client.attach_image(cfg, path, caption).await {
+                Ok(id) => ToolOutcome::Result(format!("image attached to the ticket chat (id {id})")),
+                Err(e) => ToolOutcome::Result(format!("error attaching image: {e}")),
+            }
+        }
+        "kanban_fetch_image" => {
+            let image_id = args.get("image_id").and_then(|v| v.as_str()).unwrap_or("");
+            match client.fetch_image(cfg, image_id).await {
+                Ok(rel) => ToolOutcome::Result(format!(
+                    "image downloaded to worktree file {rel} — inspect it there"
+                )),
+                Err(e) => ToolOutcome::Result(format!("error fetching image: {e}")),
+            }
+        }
         "kanban_block" => {
             let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("blocked by agent");
             let _ = client.post_run("block", json!({"reason": reason})).await;
@@ -610,6 +729,8 @@ async fn main() {
     let mut last_hash = diff_hash(&cfg.worktree);
     let mut no_progress = 0usize;
     let mut steps = 0usize;
+    let mut last_call_sig = String::new();
+    let mut repeat_count = 0usize;
 
     loop {
         if steps >= cfg.max_steps {
@@ -674,6 +795,7 @@ async fn main() {
             std::process::exit(2);
         }
 
+        let mut iter_progress = false;
         for call in &tool_calls {
             steps += 1;
             let id = call.get("id").and_then(|v| v.as_str()).unwrap_or("call");
@@ -682,6 +804,43 @@ async fn main() {
             let args_text = func.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
             let args: Value = serde_json::from_str(args_text).unwrap_or_else(|_| json!({}));
             eprintln!("[agent] step {}: {} {}", steps, name, args_text.chars().take(160).collect::<String>());
+            // Repetition guard: the identical call over and over is a
+            // loop whatever the role (the real stuck signal).
+            let sig = format!("{name}:{args_text}");
+            if sig == last_call_sig {
+                repeat_count += 1;
+                if repeat_count >= 3 {
+                    let reason = format!(
+                        "loop detected: identical tool call repeated: {}",
+                        sig.chars().take(120).collect::<String>()
+                    );
+                    let _ = client.post_run("block", json!({"reason": reason})).await;
+                    eprintln!("[agent] BLOCKED: {reason}");
+                    std::process::exit(2);
+                }
+            } else {
+                repeat_count = 0;
+                last_call_sig = sig;
+            }
+            // Milestone tools count as progress even when the diff does
+            // not change — Designer/QA are read-only by design, so a
+            // diff-only detector would false-block them within steps.
+            if matches!(
+                name,
+                "write_file"
+                    | "edit_file"
+                    | "bash"
+                    | "kanban_progress"
+                    | "kanban_comment"
+                    | "kanban_attach_image"
+                    | "kanban_fetch_image"
+                    | "submit_design"
+                    | "submit_report"
+                    | "submit_profile"
+                    | "propose_prompt"
+            ) {
+                iter_progress = true;
+            }
             let res = execute_tool(&client, &cfg, name, &args).await;
             let result_text = match &res {
                 ToolOutcome::Result(t) => t.clone(),
@@ -703,16 +862,18 @@ async fn main() {
             }
         }
 
-        // No-progress detection (spec §8): unchanged diff hash across steps.
+        // No-progress backstop (spec §8): no diff change AND no
+        // milestone tool across many iterations. The repetition guard
+        // above catches true loops; this only stops endless wandering.
         let hash = diff_hash(&cfg.worktree);
-        if hash == last_hash {
-            no_progress += 1;
-        } else {
+        if hash != last_hash || iter_progress {
             no_progress = 0;
             last_hash = hash;
+        } else {
+            no_progress += 1;
         }
-        if no_progress >= 5 {
-            let reason = "loop detected: no progress in 5 steps (unchanged diff)".to_string();
+        if no_progress >= 8 {
+            let reason = "loop detected: no progress in 8 steps (no diff change, no milestone tool)".to_string();
             let _ = client.post_run("block", json!({"reason": reason})).await;
             eprintln!("[agent] BLOCKED: {reason}");
             std::process::exit(2);

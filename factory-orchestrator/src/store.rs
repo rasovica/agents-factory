@@ -10,7 +10,8 @@ use chrono::{DateTime, Utc};
 use redb::{Database, ReadableTable, TableDefinition};
 
 use factory_domain::{
-    Account, Agent, Design, Project, PromptVersion, Run, RunEvent, Ticket, UsageRecord,
+    Account, Agent, ChatMessage, Design, Project, PromptVersion, Run, RunEvent, Ticket,
+    UsageRecord,
 };
 
 const TICKETS: TableDefinition<&str, &[u8]> = TableDefinition::new("tickets");
@@ -24,6 +25,8 @@ const ACCOUNTS: TableDefinition<&str, &[u8]> = TableDefinition::new("accounts");
 const USAGE: TableDefinition<&str, &[u8]> = TableDefinition::new("usage");
 const TOKEN_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("token_index");
 const HANDOFFS: TableDefinition<&str, &[u8]> = TableDefinition::new("handoffs");
+/// ticket_id -> Vec<ChatMessage> JSON (the ticket's conversation).
+const CHAT: TableDefinition<&str, &[u8]> = TableDefinition::new("ticket_chat");
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -69,6 +72,7 @@ impl Store {
             let _ = write.open_table(USAGE).map_err(|e| StoreError::Redb(e.to_string()))?;
             let _ = write.open_table(TOKEN_INDEX).map_err(|e| StoreError::Redb(e.to_string()))?;
             let _ = write.open_table(HANDOFFS).map_err(|e| StoreError::Redb(e.to_string()))?;
+            let _ = write.open_table(CHAT).map_err(|e| StoreError::Redb(e.to_string()))?;
         }
         write.commit().map_err(|e| StoreError::Redb(e.to_string()))?;
         Ok(Store { db })
@@ -266,6 +270,29 @@ impl Store {
             .collect();
         v.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
         Ok(v)
+    }
+
+    // ── ticket chat ──
+    /// Append one turn to a ticket's conversation (insertion order kept).
+    pub fn append_chat(&self, msg: &ChatMessage) -> Result<()> {
+        let mut v = self.chat_for_ticket(&msg.ticket_id)?;
+        v.push(msg.clone());
+        self.put(CHAT, &msg.ticket_id, &enc(&v)?)
+    }
+    /// Append many turns at once (seeding a ticket from a PM-chat grill).
+    pub fn append_chat_many(&self, ticket_id: &str, msgs: &[ChatMessage]) -> Result<()> {
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        let mut v = self.chat_for_ticket(ticket_id)?;
+        v.extend(msgs.iter().cloned());
+        self.put(CHAT, ticket_id, &enc(&v)?)
+    }
+    pub fn chat_for_ticket(&self, ticket_id: &str) -> Result<Vec<ChatMessage>> {
+        Ok(match self.get(CHAT, ticket_id)? {
+            Some(b) => dec(&b)?,
+            None => Vec::new(),
+        })
     }
 
     // ── prompt versions ──

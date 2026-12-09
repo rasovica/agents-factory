@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use factory_domain::{
-    AgentRole, Priority, Run, RunEvent, RunEventKind, RunStatus, Size, Stage, StageEvent,
-    StageMachine, Ticket,
+    AgentRole, ChatKind, ChatMessage, Priority, Run, RunEvent, RunEventKind, RunStatus, Size,
+    Stage, StageEvent, StageMachine, Ticket,
 };
 use uuid::Uuid;
 
@@ -91,6 +91,77 @@ fn stack_of(state: &AppState, ticket: &Ticket) -> String {
     "base".to_string()
 }
 
+fn agent_name_of(state: &AppState, agent_id: &str) -> String {
+    state
+        .store
+        .get_agent(agent_id)
+        .ok()
+        .flatten()
+        .map(|a| a.name)
+        .unwrap_or_else(|| agent_id.to_string())
+}
+
+/// One turn in the ticket chat (spec §4): the PM's spawn notices and
+/// each subagent's finish report. Persisted + broadcast like events.
+#[allow(clippy::too_many_arguments)]
+fn post_chat_turn(
+    state: &AppState,
+    ticket_id: &str,
+    author: &str,
+    role: Option<AgentRole>,
+    agent_name: Option<String>,
+    run_id: Option<String>,
+    kind: ChatKind,
+    text: &str,
+) {
+    let msg = ChatMessage {
+        id: Uuid::new_v4().to_string(),
+        ticket_id: ticket_id.to_string(),
+        author: author.to_string(),
+        role,
+        agent_name,
+        run_id: run_id.clone(),
+        kind,
+        text: text.to_string(),
+        image_id: None,
+        image_mime: None,
+        timestamp: Utc::now(),
+    };
+    let _ = state.store.append_chat(&msg);
+    state.broadcast(ticket_id, run_id.as_deref().unwrap_or(""), text, true);
+}
+
+/// Shared ticket history handed to every sub-run (spec §4: all agents
+/// get the ticket's conversation). Recent turns only, size-capped;
+/// image attachments are listed by id so agents can fetch them.
+fn chat_history_text(state: &AppState, ticket_id: &str) -> String {
+    let msgs = state.store.chat_for_ticket(ticket_id).unwrap_or_default();
+    if msgs.is_empty() {
+        return String::new();
+    }
+    let start = msgs.len().saturating_sub(60);
+    let mut out = String::from(
+        "Ticket conversation so far — you, the PM, the human and other subagents all read this same thread. \
+         [image: id] marks an attached image; kanban_fetch_image downloads it into your worktree:\n",
+    );
+    for m in &msgs[start..] {
+        let who = match &m.role {
+            Some(r) => format!("{} ({})", m.author, r.label()),
+            None => m.author.clone(),
+        };
+        let text: String = m.text.chars().take(600).collect();
+        out.push_str(&format!("- {who}: {text}"));
+        if let Some(img) = &m.image_id {
+            out.push_str(&format!(" [image: {img}]"));
+        }
+        out.push('\n');
+        if out.len() > 24_000 {
+            break;
+        }
+    }
+    out
+}
+
 fn log_event(state: &AppState, ticket_id: &str, run_id: &str, kind: RunEventKind, message: &str, milestone: bool) {
     let ev = RunEvent {
         id: Uuid::new_v4().to_string(),
@@ -144,6 +215,24 @@ async fn run_subrun(
         .ok()
         .flatten();
     let budget = effective_budget(state, ticket);
+    // Submission-artifact snapshots for roles without run:handoff
+    // (Designer submits a design, DevOps a profile proposal): a new
+    // artifact during the run is their handoff (see outcome below).
+    let design_before = state
+        .store
+        .latest_design(&ticket.id)
+        .ok()
+        .flatten()
+        .map(|d| d.version)
+        .unwrap_or(0);
+    let profile_before: Option<String> = project.as_ref().and_then(|p| {
+        state
+            .store
+            .get_handoff(&format!("profile:{}", p.id))
+            .ok()
+            .flatten()
+            .map(|v| v.to_string())
+    });
     let run_id = Uuid::new_v4().to_string();
     let plain_token = tokens::generate_token();
     let mut run = Run {
@@ -161,6 +250,7 @@ async fn run_subrun(
         updated_at: Utc::now(),
     };
     let _ = state.store.put_run(&run);
+    let display_name = agent_name_of(state, agent_id);
     log_event(
         state,
         &ticket.id,
@@ -177,6 +267,16 @@ async fn run_subrun(
             Err(e) => {
                 run.status = RunStatus::Blocked;
                 let _ = state.store.put_run(&run);
+                post_chat_turn(
+                    state,
+                    &ticket.id,
+                    &display_name,
+                    Some(role.clone()),
+                    Some(display_name.clone()),
+                    Some(run_id.clone()),
+                    ChatKind::Finished,
+                    &format!("Blocked: worktree setup failed: {e}"),
+                );
                 return SubRunInfo {
                     run,
                     outcome: SubRunOutcome::Blocked { reason: format!("worktree setup failed: {e}") },
@@ -206,6 +306,11 @@ async fn run_subrun(
     env.insert("FACTORY_MAX_STEPS".into(), budget.default_steps.to_string());
     if !human_note.trim().is_empty() {
         env.insert("FACTORY_HUMAN_NOTES".into(), human_note.to_string());
+    }
+    // Shared ticket history: every subagent reads the same conversation.
+    let history = chat_history_text(state, &ticket.id);
+    if !history.is_empty() {
+        env.insert("FACTORY_TICKET_HISTORY".into(), history);
     }
     if !prompt_override.trim().is_empty() {
         env.insert("FACTORY_PROMPT_OVERRIDE".into(), prompt_override);
@@ -248,6 +353,22 @@ async fn run_subrun(
         agent_bin: state.config.agent_bin.clone(),
     };
 
+    // The PM spawns this subagent into the ticket chat; clicking its
+    // card shows the live run (steps/tokens/latest actions).
+    post_chat_turn(
+        state,
+        &ticket.id,
+        "PM",
+        Some(role.clone()),
+        Some(display_name.clone()),
+        Some(run_id.clone()),
+        ChatKind::Spawned,
+        &format!(
+            "{display_name} ({}) joined the ticket — spawned by the PM.",
+            role.label()
+        ),
+    );
+
     let child = match podman::spawn_agent(&state.config.container_mode, &spec).await {
         Ok(c) => c,
         Err(e) => {
@@ -256,6 +377,16 @@ async fn run_subrun(
             run.updated_at = Utc::now();
             let _ = state.store.put_run(&run);
             log_event(state, &ticket.id, &run_id, RunEventKind::Error, &format!("spawn failed: {e}"), true);
+            post_chat_turn(
+                state,
+                &ticket.id,
+                &display_name,
+                Some(role.clone()),
+                Some(display_name.clone()),
+                Some(run_id.clone()),
+                ChatKind::Finished,
+                &format!("Blocked: agent spawn failed: {e}"),
+            );
             return SubRunInfo {
                 run,
                 outcome: SubRunOutcome::Blocked { reason: format!("agent spawn failed: {e}") },
@@ -361,6 +492,37 @@ async fn run_subrun(
             .unwrap_or("")
             .to_string();
         SubRunOutcome::Handoff { passed, summary }
+    } else if run.role == AgentRole::Designer {
+        // Designer has no run:handoff cap by design (it must not move
+        // cards); its submission artifact is the versioned design.
+        match state.store.latest_design(&ticket.id).ok().flatten() {
+            Some(d) if d.version > design_before => SubRunOutcome::Handoff {
+                passed: true,
+                summary: format!("design v{} submitted: {}", d.version, d.summary),
+            },
+            _ => SubRunOutcome::Blocked {
+                reason: "designer exited without submitting a design".into(),
+            },
+        }
+    } else if run.role == AgentRole::DevOps {
+        let now = project.as_ref().and_then(|p| {
+            state
+                .store
+                .get_handoff(&format!("profile:{}", p.id))
+                .ok()
+                .flatten()
+                .map(|v| v.to_string())
+        });
+        if now.is_some() && now != profile_before {
+            SubRunOutcome::Handoff {
+                passed: true,
+                summary: "profile proposed for human confirmation".into(),
+            }
+        } else {
+            SubRunOutcome::Blocked {
+                reason: "devops exited without proposing a profile".into(),
+            }
+        }
     } else {
         // Child exited without handoff/block: treat tool-less exit as blocked.
         run.status = RunStatus::Blocked;
@@ -378,6 +540,29 @@ async fn run_subrun(
     }
     run.updated_at = Utc::now();
     let _ = state.store.put_run(&run);
+    // Finish report in the ticket chat, signed by the worker itself.
+    let fin_text = match &outcome {
+        SubRunOutcome::Handoff { summary, .. } => {
+            if summary.trim().is_empty() {
+                "Finished and handed off.".to_string()
+            } else {
+                format!("Finished: {summary}")
+            }
+        }
+        SubRunOutcome::Blocked { reason } => format!("Blocked: {reason}"),
+        SubRunOutcome::TimedOut { what } => format!("Stopped: {what} budget exhausted."),
+        SubRunOutcome::Cancelled => "Stopped: cancelled by you.".to_string(),
+    };
+    post_chat_turn(
+        state,
+        &ticket.id,
+        &display_name,
+        Some(role.clone()),
+        Some(display_name.clone()),
+        Some(run_id.clone()),
+        ChatKind::Finished,
+        &fin_text,
+    );
     let _ = child_slot;
     SubRunInfo { run, outcome }
 }

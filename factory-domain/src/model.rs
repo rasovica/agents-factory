@@ -221,6 +221,18 @@ impl AgentRole {
             AgentRole::Hr => "hr",
         }
     }
+
+    /// Human-facing label ("Dev", "QA", …) for chat cards and chips.
+    pub fn label(&self) -> &'static str {
+        match self {
+            AgentRole::Pm => "PM",
+            AgentRole::Designer => "Designer",
+            AgentRole::Dev => "Dev",
+            AgentRole::Qa => "QA",
+            AgentRole::DevOps => "DevOps",
+            AgentRole::Hr => "HR",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -328,6 +340,38 @@ pub struct RunEvent {
     pub run_id: String,
     pub kind: RunEventKind,
     pub message: String,
+    pub timestamp: DateTime<Utc>,
+}
+
+/// What sort of turn a chat message is. `Spawned`/`Finished` bracket a
+/// subagent run in the ticket chat; `Message` is an ordinary turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatKind {
+    Message,
+    Spawned,
+    Finished,
+}
+
+/// One turn in a ticket's chat (spec §4): the ticket IS a conversation.
+/// The PM grill, human steering/examples, and every subagent's
+/// comments and finish reports live here, and the full history is
+/// handed to each agent run so nobody works blind to the others.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: String,
+    pub ticket_id: String,
+    /// Display speaker: "You", "PM", or an agent name (e.g. "qa-1").
+    pub author: String,
+    /// Subagent role for run-linked messages (None for human/PM turns).
+    pub role: Option<AgentRole>,
+    pub agent_name: Option<String>,
+    /// Run this turn belongs to (subagent spawn/comment/finish/image).
+    pub run_id: Option<String>,
+    pub kind: ChatKind,
+    pub text: String,
+    /// Attached image file id (under the ticket's chat-images dir).
+    pub image_id: Option<String>,
+    pub image_mime: Option<String>,
     pub timestamp: DateTime<Utc>,
 }
 

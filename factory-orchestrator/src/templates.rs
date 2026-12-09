@@ -13,7 +13,11 @@
 //!   milestones, throttled client-side; HTMX swaps never steal focus
 //!   (focus is restored to the triggering control after settle).
 
-use factory_domain::{Agent, Priority, Project, PromptVersion, RunEvent, Size, Stage, Ticket};
+use std::collections::HashMap;
+
+use factory_domain::{
+    Agent, ChatMessage, Priority, Project, PromptVersion, RunEvent, Size, Stage, Ticket,
+};
 use factory_router::AccountView;
 
 pub fn esc(s: &str) -> String {
@@ -85,6 +89,15 @@ dialog{border:2px solid var(--line);border-radius:.5rem;padding:1.25rem;width:mi
 dialog:not([open]){display:none!important}
 dialog::backdrop{background:rgba(17,24,39,.55)}
 .chat{display:flex;flex-direction:column;gap:.75rem;margin:1rem 0;max-width:48rem}
+.bb-sub{border:2px solid var(--accent);background:#eff6ff;width:100%}
+.bb-sub summary{min-height:2.5rem;display:flex;align-items:center;cursor:pointer;font-weight:700}
+.bb dl{display:grid;grid-template-columns:auto 1fr;gap:.15rem .75rem;margin:.5rem 0}
+.bb dt{font-weight:700}
+.bb dd{margin:0;min-width:0}
+.chat img{max-width:min(32rem,100%);height:auto;display:block;margin-top:.5rem;border:1px solid var(--line);border-radius:.375rem;background:#fff}
+.chat .bb p{white-space:pre-wrap;overflow-wrap:anywhere}
+.triage-row{display:flex;flex-wrap:wrap;gap:.5rem;align-items:end;margin:.5rem 0 1rem}
+.triage-row label{margin:0}
 .bb{border:2px solid var(--line);border-radius:.5rem;padding:.75rem 1rem;background:#fff}
 .bb-pm{background:#eef1f5;align-self:flex-start;width:100%}
 .bb-you{border-color:var(--accent);align-self:flex-end;width:fit-content;max-width:90%}
@@ -461,16 +474,11 @@ fn pm_start_html(data: &PmChatData) -> String {
 <select id="pm-project" name="project_id" required>{opts}</select>
 <label for="pm-description">Description — rough is fine, the PM will sharpen it (optional)</label>
 <textarea id="pm-description" name="description" rows="3"></textarea>
-{size}{prio}
-<label for="pm-criteria">Acceptance criteria (optional — or draft them with the PM, one per line)</label>
-<textarea id="pm-criteria" name="criteria" rows="3"></textarea>
-<label for="pm-constraints">Constraints (optional)</label>
-<input id="pm-constraints" name="constraints" type="text">
+<label for="pm-hint">Hint for the PM (optional)</label>
+<input id="pm-hint" name="hint" type="text" placeholder="e.g. \"this is urgent, customer is waiting\"">
 <div class="actions"><button class="primary" id="btn-pm-start" type="submit">Start grilling</button></div>
 </form>"##,
         opts = opts,
-        size = radio_group("size", "Size", &[("S", "Small (S)"), ("M", "Medium (M)"), ("L", "Large (L)")], "M"),
-        prio = radio_group("priority", "Priority", &[("Low", "Low"), ("Normal", "Normal"), ("High", "High"), ("Urgent", "Urgent")], "Normal"),
     ));
     s
 }
@@ -583,6 +591,29 @@ pub struct TicketPageData {
     pub qa_criteria: Vec<(String, Option<bool>, String)>,
     pub paused: bool,
     pub profile_proposal: String,
+    /// The ticket conversation (PM grill, human turns, subagent turns/images).
+    pub chat: Vec<ChatMessage>,
+    /// Live/final detail per subagent run, keyed by run id (click-to-expand
+    /// cards in the chat render from this).
+    pub subagents: HashMap<String, SubagentView>,
+}
+
+/// What a subagent run is up to, for the expandable chat card.
+#[derive(Clone, Debug, Default)]
+pub struct SubagentView {
+    pub run_id: String,
+    pub role_label: String,
+    pub agent_name: String,
+    pub status_label: String,
+    pub steps_used: usize,
+    pub steps_max: usize,
+    pub tokens_used: u64,
+    pub tokens_max: u64,
+    pub started_label: String,
+    pub elapsed_label: String,
+    pub last_action: String,
+    /// Recent run events, oldest first, pre-formatted "HH:MM:SS message".
+    pub recent: Vec<String>,
 }
 
 fn criteria_section(d: &TicketPageData) -> String {
@@ -779,23 +810,169 @@ fn history_section(d: &TicketPageData) -> String {
     s
 }
 
+/// Click-to-expand worker card: what a subagent run is up to right
+/// now (status, steps/tokens used, latest actions). Rendered once per
+/// run, at its first turn in the chat.
+fn subagent_card(sv: &SubagentView) -> String {
+    let recent = if sv.recent.is_empty() {
+        r##"<p class="meta">No activity recorded yet.</p>"##.to_string()
+    } else {
+        let mut s = String::from(r##"<ol class="history">"##);
+        for r in &sv.recent {
+            s.push_str(&format!("<li>{}</li>", esc(r)));
+        }
+        s.push_str("</ol>");
+        s
+    };
+    let last = if sv.last_action.trim().is_empty() {
+        "(nothing yet)".to_string()
+    } else {
+        esc(&sv.last_action)
+    };
+    format!(
+        r##"<details class="bb bb-sub"><summary>{name} · {role} — {status}</summary>
+<dl><dt>Started</dt><dd>{started}</dd><dt>Elapsed</dt><dd>{elapsed}</dd><dt>Steps</dt><dd>{steps_used} of {steps_max}</dd><dt>Tokens</dt><dd>{tokens} used</dd><dt>Last action</dt><dd>{last}</dd></dl>
+{recent}</details>"##,
+        name = esc(&sv.agent_name),
+        role = esc(&sv.role_label),
+        status = esc(&sv.status_label),
+        started = esc(&sv.started_label),
+        elapsed = esc(&sv.elapsed_label),
+        steps_used = sv.steps_used,
+        steps_max = sv.steps_max,
+        tokens = sv.tokens_used,
+        last = last,
+        recent = recent,
+    )
+}
+
+fn chat_bubble(d: &TicketPageData, m: &ChatMessage) -> String {
+    let role_chip = match &m.role {
+        Some(r) => format!(r##" <span class="chip">{}</span>"##, esc(r.label())),
+        None => String::new(),
+    };
+    let text = if m.text.trim().is_empty() {
+        String::new()
+    } else {
+        format!(r##"<p>{}</p>"##, esc(&m.text))
+    };
+    let img = match &m.image_id {
+        Some(id) => format!(
+            r##"<img src="/ui/tickets/{tid}/images/{id}" alt="Image attached by {author}">"##,
+            tid = d.ticket.id,
+            id = esc(id),
+            author = esc(&m.author),
+        ),
+        None => String::new(),
+    };
+    let cls = if m.author == "You" {
+        "bb bb-you"
+    } else if m.author == "PM" {
+        "bb bb-pm"
+    } else {
+        "bb"
+    };
+    format!(
+        r##"<div class="{cls}"><p class="bb-who">{author}{role_chip} · <time datetime="{ts}">{hm}</time></p>{text}{img}</div>"##,
+        cls = cls,
+        author = esc(&m.author),
+        role_chip = role_chip,
+        ts = m.timestamp.to_rfc3339(),
+        hm = m.timestamp.format("%H:%M:%S"),
+        text = text,
+        img = img,
+    )
+}
+
+/// The ticket IS a conversation (spec §4): PM grill, human steering +
+/// example images, and every subagent's spawn/comment/image/finish
+/// turns. The composer both chats and steers the running agent.
+fn chat_section(d: &TicketPageData) -> String {
+    let t = &d.ticket;
+    let mut s = String::from(
+        r##"<section aria-labelledby="chat-h"><h2 id="chat-h">Ticket chat</h2>
+<p class="meta">This ticket is one conversation: you, the PM, and every subagent read the same history. Anything you send here steers whoever is working right now. Click a worker's card to see what it is up to, and attach example images (mockups, screenshots) — the team reads those too.</p>"##,
+    );
+    if d.chat.is_empty() {
+        s.push_str(r##"<p class="meta">No messages yet — the next agent to run will read whatever you write here.</p>"##);
+    } else {
+        s.push_str(r##"<div class="chat" role="log" aria-label="Ticket conversation">"##);
+        let mut rendered: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for m in &d.chat {
+            if let Some(rid) = &m.run_id {
+                if !rendered.contains(rid.as_str()) {
+                    if let Some(sub) = d.subagents.get(rid) {
+                        s.push_str(&subagent_card(sub));
+                        rendered.insert(rid.as_str());
+                    }
+                }
+            }
+            s.push_str(&chat_bubble(d, m));
+        }
+        s.push_str("</div>");
+    }
+    s.push_str(&format!(
+        r##"<form hx-post="/ui/tickets/{tid}/chat" hx-target="#ticket-main" hx-swap="outerHTML" enctype="multipart/form-data">
+<label for="chat-text">Message this ticket</label>
+<textarea id="chat-text" name="text" rows="2" placeholder="Steer the running agent, add an example, or ask a question…"></textarea>
+<label for="chat-image">Attach an example image (optional)</label>
+<input id="chat-image" name="image" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
+<div class="actions"><button class="primary" id="btn-chat-{tid}" type="submit">Send message</button></div>
+</form>"##,
+        tid = t.id,
+    ));
+    s.push_str("</section>");
+    s
+}
+
+/// Human re-triage: size/priority are the PM's estimate at intake, but
+/// the human can override either here at any time (spec §4).
+fn triage_section(d: &TicketPageData) -> String {
+    let t = &d.ticket;
+    let size_sel = |v: &Size| if &t.size == v { " selected" } else { "" };
+    let prio_sel = |v: &Priority| if &t.priority == v { " selected" } else { "" };
+    format!(
+        r##"<form class="triage-row" hx-post="/ui/tickets/{tid}/triage" hx-target="#ticket-main" hx-swap="outerHTML" aria-label="Ticket triage">
+<label for="triage-size">Size</label>
+<select id="triage-size" name="size">
+<option value="S"{ss}>S — small</option>
+<option value="M"{sm}>M — medium</option>
+<option value="L"{sl}>L — large</option>
+</select>
+<label for="triage-priority">Priority</label>
+<select id="triage-priority" name="priority">
+<option value="Low"{pl}>Low</option>
+<option value="Normal"{pn}>Normal</option>
+<option value="High"{ph}>High</option>
+<option value="Urgent"{pu}>Urgent</option>
+</select>
+<button id="btn-triage-{tid}" type="submit">Save triage</button>
+<span class="meta">PM-estimated — change any time.</span>
+</form>"##,
+        tid = t.id,
+        ss = size_sel(&Size::S),
+        sm = size_sel(&Size::M),
+        sl = size_sel(&Size::L),
+        pl = prio_sel(&Priority::Low),
+        pn = prio_sel(&Priority::Normal),
+        ph = prio_sel(&Priority::High),
+        pu = prio_sel(&Priority::Urgent),
+    )
+}
+
 pub fn ticket_main(d: &TicketPageData) -> String {
     let t = &d.ticket;
     format!(
         r##"<div id="ticket-main">
 <h1>{title}</h1>
 <p>{chip} <span class="chip">Size {size}</span> <span class="chip">{prio}</span> <span class="chip">Project: {proj}</span></p>
+{triage}
 {live}
 <section aria-labelledby="desc-h"><h2 id="desc-h">Description</h2><p>{desc}</p>
 <p class="meta">Constraints: {cons}</p>
 <p class="meta">Non-goals: {nongoals}</p></section>
+{chat}
 {grilling}{criteria}{design}{actions}
-<section aria-labelledby="note-h"><h2 id="note-h">Steering</h2>
-<form hx-post="/ui/tickets/{tid}/note" hx-target="#ticket-main" hx-swap="outerHTML">
-<label for="steer-note">Note for the running agent (injected at the next step boundary)</label>
-<textarea id="steer-note" name="text" rows="2" required></textarea>
-<button id="btn-note-{tid}" type="submit">Send note</button>
-</form></section>
 {history}
 <p><a href="/">← Back to board</a></p>
 </div>"##,
@@ -804,15 +981,16 @@ pub fn ticket_main(d: &TicketPageData) -> String {
         size = size_label(&t.size),
         prio = priority_label(&t.priority),
         proj = esc(&t.project_id),
+        triage = triage_section(d),
         live = live_section(d),
         desc = if t.description.trim().is_empty() { "(none yet)".to_string() } else { esc(&t.description) },
         cons = esc(&t.constraints),
         nongoals = esc(&t.non_goals),
+        chat = chat_section(d),
         criteria = criteria_section(d),
         design = design_section(d),
         grilling = grilling_section(d),
         actions = actions_section(d),
-        tid = t.id,
         history = history_section(d),
     )
 }
@@ -1135,6 +1313,7 @@ mod tests {
                 elapsed_label: String::new(), diff_stat: String::new(),
                 blocked_reason: String::new(), qa_criteria: Vec::new(),
                 paused: false, profile_proposal: String::new(),
+                chat: Vec::new(), subagents: std::collections::HashMap::new(),
             }),
             agents_page(&[], &[], &[project.clone()]),
             router_page(&[], &[], &[], (0, 0, 0.0)),
@@ -1165,6 +1344,14 @@ mod tests {
         assert!(pm_start.contains("for=\"pm-title\""), "pm start title must be labelled");
         assert!(pm_start.contains("for=\"pm-project\""), "pm project select must be labelled");
         assert!(pm_start.contains("Start grilling"), "pm start must hand off to the PM");
+        assert!(!pm_start.contains("name=\"size\""), "humans never estimate size — the PM does");
+        assert!(!pm_start.contains("name=\"priority\""), "humans never pick priority — the PM does");
+        assert!(!pm_start.contains("for=\"pm-criteria\""), "criteria are PM-proposed in chat, not a human form");
+        assert!(!pm_start.contains("for=\"pm-constraints\""), "constraints are PM-proposed in chat, not a human form");
+        let all_pages = pages.join("");
+        assert!(all_pages.contains("Ticket chat"), "ticket page must be a chat");
+        assert!(all_pages.contains("Save triage"), "ticket page must let the human re-triage size/priority");
+        assert!(all_pages.contains("Message this ticket"), "ticket chat composer must be present");
         assert!(pm_start.contains("before</strong> anything is created"), "pm start must explain grill-before-create");
         // PM chat draft: summary card, chat bubbles, next question,
         // ask-the-PM skip and discard affordances.
