@@ -201,6 +201,9 @@ fn count_qa_failures(state: &AppState, ticket_id: &str) -> usize {
 pub fn build_app(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/api/status", get(status_ep))
+        .route("/api/control/global-pause", post(global_pause_ep))
+        .route("/api/control/stop-now", post(stop_now_ep))
         .route("/v1/chat/completions", post(chat_completions))
         // REST tickets
         .route("/api/tickets", post(create_ticket).get(list_tickets))
@@ -290,6 +293,94 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "container_mode": format!("{:?}", state.config.container_mode),
         "podman_available": crate::podman::podman_available().await,
     }))
+}
+
+/// Aggregated factory state for the tray companion / status polling:
+/// busy ticket, global pause, board-column counts, token totals, uptime,
+/// and (on Linux) orchestrator CPU%/RSS.
+async fn status_ep(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_human(&state, &headers)?;
+    let (mut needs_you, mut ready, mut working, mut blocked, mut done) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    for t in state.store.list_tickets().unwrap_or_default() {
+        match t.stage.board_column() {
+            factory_domain::BoardColumn::NeedsYou => needs_you += 1,
+            factory_domain::BoardColumn::Ready => ready += 1,
+            factory_domain::BoardColumn::AgentsWorking => working += 1,
+            factory_domain::BoardColumn::Blocked => blocked += 1,
+            factory_domain::BoardColumn::Done => done += 1,
+        }
+    }
+    let busy = state.busy_ticket.lock().await.clone();
+    let busy_stage = match &busy {
+        Some(id) => state
+            .store
+            .get_ticket(id)
+            .ok()
+            .flatten()
+            .map(|t| t.stage.as_str().to_string()),
+        None => None,
+    };
+    let global_paused = *state.global_paused.lock().await;
+    let (cpu_percent, rss_mb) = state::process_metrics();
+    let (_, _, (ti, to, _)) = usage_aggregates(&state);
+    Ok(Json(json!({
+        "running": busy.is_some(),
+        "busy_ticket": busy,
+        "busy_stage": busy_stage,
+        "global_paused": global_paused,
+        "counts": {
+            "needs_you": needs_you,
+            "ready": ready,
+            "working": working,
+            "blocked": blocked,
+            "done": done,
+        },
+        "container_mode": format!("{:?}", state.config.container_mode),
+        "uptime_secs": state.started_at.elapsed().as_secs(),
+        "cpu_percent": cpu_percent,
+        "rss_mb": rss_mb,
+        "tokens_total": ti + to,
+    })))
+}
+
+#[derive(Deserialize)]
+struct GlobalPauseReq {
+    paused: bool,
+}
+
+/// Tray/board global pause: while paused the scheduler starts no new
+/// tickets ("pause after current ticket"); a running pipeline finishes.
+async fn global_pause_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<GlobalPauseReq>,
+) -> Result<Json<Value>, ApiError> {
+    require_human(&state, &headers)?;
+    *state.global_paused.lock().await = req.paused;
+    let msg = if req.paused {
+        "global pause set — no new tickets will start"
+    } else {
+        "global pause cleared — work can resume"
+    };
+    let busy = state.busy_ticket.lock().await.clone();
+    state.broadcast(busy.as_deref().unwrap_or(""), "", msg, true);
+    Ok(Json(json!({"global_paused": req.paused})))
+}
+
+/// Tray "stop work now": pause globally and cancel the running ticket
+/// (child killed, worktree preserved as Blocked — same as board cancel).
+async fn stop_now_ep(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    require_human(&state, &headers)?;
+    *state.global_paused.lock().await = true;
+    let busy = state.busy_ticket.lock().await.clone();
+    let mut stopped = None;
+    if let Some(id) = &busy {
+        if let Ok(Some(ticket)) = state.store.get_ticket(id) {
+            do_cancel(&state, &ticket).await?;
+            stopped = Some(id.clone());
+        }
+    }
+    Ok(Json(json!({"stopped_ticket": stopped, "global_paused": true})))
 }
 
 async fn static_css() -> impl IntoResponse {

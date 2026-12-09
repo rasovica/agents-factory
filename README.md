@@ -32,6 +32,8 @@ Crates:
   loop detection, secret redaction.
 - `factory-cli` — human CLI (`factory` binary) plus `factory mcp` MCP server,
   both over the same REST API.
+- `factory-tray` — Windows tray companion (Windows only): mirrors factory
+  state on a tray icon and offers board-open / pause / stop-now controls.
 
 Storage: **redb** single file (pure Rust, ACID). No SQLite/Postgres.
 
@@ -235,6 +237,37 @@ cargo build --workspace
 
 CLI intake works too: `factory ticket create --title T --project ID`.
 
+### Windows tray companion
+
+```sh
+cargo build -p factory-tray
+.\target\debug\factory-tray.exe
+```
+
+`factory-tray` sits in the Windows tray while `factory serve` runs
+(typically inside WSL2 — Windows loopback forwards to the WSL2 guest, so
+the default `http://127.0.0.1:4319` reaches it). Every 2s it polls
+`GET /api/status` and shows state on the icon (status dot: grey = not
+reachable, blue = idle, green = agents working, amber = paused,
+orange = tickets need you, red = blocked tickets) and in the tooltip.
+Right-click menu:
+
+- **Open factory board** — kanban in the default browser (double-clicking
+  the tray icon does the same).
+- **Pause after current ticket** — global scheduler pause: the running
+  pipeline finishes its ticket, no new tickets start. **Resume work**
+  clears it.
+- **Stop work now** — global pause + cancel the running ticket (child
+  killed, worktree preserved as Blocked, same as board cancel).
+- Status lines show counts (need you / ready / blocked / done), active
+  stage, and — when the orchestrator runs on Linux — its CPU % and RAM
+  (`/proc`), uptime, and token totals.
+- **Quit tray** — exits the companion only; the factory keeps running.
+
+Env: `FACTORY_TRAY_API` (default `FACTORY_API`, else
+`http://127.0.0.1:4319`); `FACTORY_ACCESS_TOKEN` is passed through as a
+bearer token when the orchestrator requires one.
+
 ### Adding provider accounts (Router page)
 
 Open the **Router** page, fill in name / endpoint (OpenAI-compatible base
@@ -262,5 +295,6 @@ from the profile's size class (S/M/L). Set `FACTORY_AGENT_BIN` if the
 | `FACTORY_ACCESS_TOKEN` | required for non-loopback binds / remote UI access |
 | `FACTORY_CONTAINER_MODE` | `auto` \| `podman` \| `local` |
 | `FACTORY_CONTAINER_NETWORK` | container network (default `host`; empty = Podman default) |
+| `FACTORY_TRAY_API` | tray companion API base URL (default `FACTORY_API` / `http://127.0.0.1:4319`) |
 | `FACTORY_AGENT_BIN` | path to the agent binary (local mode) |
 | `FACTORY_API` | base URL for `factory ticket …` / `factory mcp` |

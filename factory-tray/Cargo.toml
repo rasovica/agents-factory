@@ -1,0 +1,16 @@
+[package]
+name = "factory-tray"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "factory-tray"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+# Small blocking HTTP client for polling the orchestrator API.
+ureq = { version = "2", features = ["json"] }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.28"

@@ -81,6 +81,12 @@ pub struct AppState {
     pub pending_notes: Arc<Mutex<HashMap<String, String>>>,
     /// Currently running agent subprocess (for cancel/kill).
     pub current_child: Arc<Mutex<Option<tokio::process::Child>>>,
+    /// Global scheduler pause (tray "pause after current ticket"): when
+    /// true the scheduler starts no new tickets; a running pipeline still
+    /// finishes its current ticket.
+    pub global_paused: Arc<Mutex<bool>>,
+    /// Process start (for /api/status uptime).
+    pub started_at: std::time::Instant,
 }
 
 impl AppState {
@@ -97,6 +103,8 @@ impl AppState {
             cancelled: Arc::new(Mutex::new(HashSet::new())),
             pending_notes: Arc::new(Mutex::new(HashMap::new())),
             current_child: Arc::new(Mutex::new(None)),
+            global_paused: Arc::new(Mutex::new(false)),
+            started_at: std::time::Instant::now(),
         }
     }
 
@@ -110,6 +118,96 @@ impl AppState {
         })
         .to_string();
         let _ = self.events_tx.send(payload);
+    }
+}
+
+// ─────────────────────── process metrics (status endpoint / tray) ───────────────────────
+//
+// The Windows tray companion polls GET /api/status for a live CPU/RAM
+// readout. On Linux (the WSL2 primary target) these come from
+// /proc/self/stat + /proc/self/status; elsewhere they are simply absent.
+
+/// Parse utime+stime ticks (fields 14+15) from a /proc/<pid>/stat line.
+/// Field 3 follows the closing paren of comm (comm itself may contain
+/// spaces/parens), so tokens are counted from the last ')'.
+pub fn parse_stat_ticks(line: &str) -> Option<u64> {
+    let after = line.rsplit(')').next()?;
+    let mut fields = after.split_whitespace();
+    let _state = fields.next()?; // field 3
+    let utime: u64 = fields.nth(10)?.parse().ok()?; // field 14
+    let stime: u64 = fields.next()?.parse().ok()?; // field 15
+    Some(utime + stime)
+}
+
+/// Parse VmRSS (KiB) from /proc/<pid>/status text.
+pub fn parse_rss_kb(status: &str) -> Option<u64> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn read_cpu_ticks() -> Option<u64> {
+    parse_stat_ticks(&std::fs::read_to_string("/proc/self/stat").ok()?)
+}
+
+#[cfg(unix)]
+fn read_rss_kb() -> Option<u64> {
+    parse_rss_kb(&std::fs::read_to_string("/proc/self/status").ok()?)
+}
+
+/// (`cpu_percent` since the previous call, `rss_mb`). CPU% is `None` on the
+/// first call (no baseline yet) and on non-unix hosts. USER_HZ is 100 on
+/// Linux, so percent = delta_ticks / (elapsed_secs * 100) * 100.
+pub fn process_metrics() -> (Option<f64>, Option<u64>) {
+    #[cfg(not(unix))]
+    {
+        return (None, None);
+    }
+    #[cfg(unix)]
+    {
+        static LAST: std::sync::Mutex<Option<(std::time::Instant, u64)>> =
+            std::sync::Mutex::new(None);
+        let rss_mb = read_rss_kb().map(|kb| kb / 1024);
+        let ticks = read_cpu_ticks();
+        let mut guard = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        let cpu_percent = match (ticks, *guard) {
+            (Some(t), Some((prev_at, prev_ticks))) if t >= prev_ticks => {
+                let secs = now.duration_since(prev_at).as_secs_f64();
+                if secs > 0.0 {
+                    Some((t - prev_ticks) as f64 / (secs * 100.0) * 100.0)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(t) = ticks {
+            *guard = Some((now, t));
+        }
+        (cpu_percent, rss_mb)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stat_ticks_parsed_after_comm_with_space() {
+        // comm "(my proc)" contains a space; utime=200 stime=50 follow it.
+        let line = "123 (my proc) R 1 123 123 0 -1 4194304 100 0 0 0 200 50 0 0 20 0 1 0 42 1000 100";
+        assert_eq!(parse_stat_ticks(line), Some(250));
+    }
+
+    #[test]
+    fn rss_parsed_from_status() {
+        let s = "Name:\tfactory\nVmRSS:\t  20480 kB\nVmSize:\t 999 kB\n";
+        assert_eq!(parse_rss_kb(s), Some(20480));
     }
 }
 

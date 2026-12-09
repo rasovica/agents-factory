@@ -31,7 +31,10 @@ pub async fn spawn_scheduler(state: AppState) {
     tokio::spawn(async move {
         loop {
             let busy = state.busy_ticket.lock().await.clone();
-            if busy.is_none() {
+            // Global pause (tray/board control): start no new tickets while
+            // paused; a running pipeline still finishes its current ticket.
+            let paused = *state.global_paused.lock().await;
+            if busy.is_none() && !paused {
                 if let Some(ticket) = next_ready(&state.store) {
                     {
                         let mut b = state.busy_ticket.lock().await;

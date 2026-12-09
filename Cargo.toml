@@ -6,6 +6,7 @@ members = [
     "factory-orchestrator",
     "factory-agent",
     "factory-cli",
+    "factory-tray",
 ]
 
 [workspace.dependencies]
