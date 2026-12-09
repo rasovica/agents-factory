@@ -19,10 +19,16 @@ pub struct BudgetConfig {
 
 impl BudgetConfig {
     pub fn for_size(size: Size) -> BudgetConfig {
+        // Generous by design: we drive free OpenRouter models, which
+        // explore a lot, re-read files, and pay a cold build per
+        // attempt. Tight step caps just force pointless restarts that
+        // burn the accumulated worktree/context for no reason — the
+        // repetition + no-progress guards in the agent are the real
+        // loop terminators; these numbers are only runaway ceilings.
         match size {
-            Size::S => BudgetConfig { default_steps: 5, default_tokens: 400_000, default_wall_clock_secs: 900, max_fix_rounds: 1 },
-            Size::M => BudgetConfig { default_steps: 12, default_tokens: 1_000_000, default_wall_clock_secs: 1800, max_fix_rounds: 2 },
-            Size::L => BudgetConfig { default_steps: 25, default_tokens: 2_500_000, default_wall_clock_secs: 3600, max_fix_rounds: 3 },
+            Size::S => BudgetConfig { default_steps: 30, default_tokens: 2_000_000, default_wall_clock_secs: 3600, max_fix_rounds: 2 },
+            Size::M => BudgetConfig { default_steps: 80, default_tokens: 8_000_000, default_wall_clock_secs: 7200, max_fix_rounds: 3 },
+            Size::L => BudgetConfig { default_steps: 160, default_tokens: 20_000_000, default_wall_clock_secs: 14400, max_fix_rounds: 4 },
         }
     }
 }

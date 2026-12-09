@@ -21,10 +21,12 @@ test_command = "cargo test"
 # lint_command = "cargo clippy --workspace --all-targets"
 
 [budgets]
-default_steps = 12
-default_tokens = 1000000
-default_wall_clock_secs = 1800
-max_fix_rounds = 2
+# Floors under the size tiers (max wins): free-model runs need room to
+# explore + iterate on cold builds; loop guards stop real runaways.
+default_steps = 80
+default_tokens = 8000000
+default_wall_clock_secs = 7200
+max_fix_rounds = 3
 
 [model_policy]
 # Empty = the router's role/size fallback chains decide. Pin a model

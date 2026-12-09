@@ -887,14 +887,14 @@ mod tests {
         // An L ticket re-triaged up must actually get the L budget.
         let mut ticket = Ticket::new("t1", "big", "p1", Size::L, Priority::Normal);
         let b = effective_budget(&state, &ticket);
-        assert_eq!(b.default_steps, 25, "L tier steps must win over the M profile");
-        assert_eq!(b.default_tokens, 2_500_000);
-        assert_eq!(b.max_fix_rounds, 3);
+        assert_eq!(b.default_steps, 160, "L tier steps must win over the M profile");
+        assert_eq!(b.default_tokens, 20_000_000);
+        assert_eq!(b.max_fix_rounds, 4);
 
         // An S ticket keeps at least the profile floor.
         ticket.size = Size::S;
         let b = effective_budget(&state, &ticket);
-        assert_eq!(b.default_steps, 12, "profile floor applies to smaller tiers");
+        assert_eq!(b.default_steps, 80, "profile floor applies to smaller tiers");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

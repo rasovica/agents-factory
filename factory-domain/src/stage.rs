@@ -244,15 +244,15 @@ mod tests {
 
     #[test]
     fn qa_fail_loops_within_budget_then_blocks() {
-        // M size: max_fix_rounds = 2
+        // Bounded fix rounds from the size budget (M tier), then Blocked.
+        let rounds = crate::budget::BudgetConfig::for_size(Size::M).max_fix_rounds;
         let mut m = machine_to_qa();
-        assert_eq!(m.advance(StageEvent::QaFail).unwrap(), Stage::FixLoop);
-        assert_eq!(m.fix_rounds, 1);
-        assert_eq!(m.advance(StageEvent::FixComplete).unwrap(), Stage::Qa);
-        assert_eq!(m.advance(StageEvent::QaFail).unwrap(), Stage::FixLoop);
-        assert_eq!(m.fix_rounds, 2);
-        assert_eq!(m.advance(StageEvent::FixComplete).unwrap(), Stage::Qa);
-        // Third failure exhausts bounded rounds -> Blocked.
+        for r in 1..=rounds {
+            assert_eq!(m.advance(StageEvent::QaFail).unwrap(), Stage::FixLoop);
+            assert_eq!(m.fix_rounds, r);
+            assert_eq!(m.advance(StageEvent::FixComplete).unwrap(), Stage::Qa);
+        }
+        // Next failure exhausts bounded rounds -> Blocked.
         assert_eq!(m.advance(StageEvent::QaFail).unwrap(), Stage::Blocked);
     }
 
@@ -283,7 +283,8 @@ mod tests {
     fn blocked_is_terminal() {
         let mut m = machine_to_qa();
         // Exhaust fix rounds -> Blocked
-        for _ in 0..3 {
+        let rounds = crate::budget::BudgetConfig::for_size(Size::M).max_fix_rounds;
+        for _ in 0..=rounds {
             let s = m.advance(StageEvent::QaFail).unwrap();
             if s == Stage::FixLoop {
                 m.advance(StageEvent::FixComplete).unwrap();

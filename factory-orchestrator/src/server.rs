@@ -3175,7 +3175,7 @@ mod profile_file_tests {
         assert_eq!(p.test_command, "cargo test");
         assert_eq!(p.budgets.default_steps, 20);
         // Untouched budget fields keep the M-tier defaults.
-        assert_eq!(p.budgets.default_tokens, 1_000_000);
+        assert_eq!(p.budgets.default_tokens, 8_000_000);
         assert_eq!(p.model_policy.default_model, "some/model");
     }
 
@@ -3194,7 +3194,7 @@ mod profile_file_tests {
         )
         .unwrap();
         let p = resolve_profile(&req(None, None, None), Some(file));
-        assert_eq!(p.budgets.default_steps, 12); // M default kept
+        assert_eq!(p.budgets.default_steps, 80); // M default kept
         assert_eq!(p.budgets.default_tokens, 5);
         assert_eq!(p.budgets.max_fix_rounds, 0); // honoured as-is
     }
