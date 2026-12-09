@@ -13,6 +13,14 @@
 //! Override with FACTORY_TRAY_API (or FACTORY_API); if the orchestrator has
 //! FACTORY_ACCESS_TOKEN set, pass the same env var here for API auth.
 //! Windows-only: on other platforms this binary just explains itself.
+//!
+//! Built as a Windows GUI-subsystem app (no console window); diagnostic
+//! logs go to `%TEMP%\factory-tray.log`. The main thread pumps Win32
+//! messages every loop iteration — tray-icon/muda dispatch right-click
+//! menus and item clicks from their window procedure, which only runs
+//! while the owning thread pumps (without this, menus never appear).
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::time::{Duration, Instant};
 
@@ -27,8 +35,41 @@ fn main() {
 #[cfg(windows)]
 fn main() {
     if let Err(e) = run() {
-        eprintln!("[factory-tray] fatal: {e}");
+        tlog(format!("fatal: {e}"));
         std::process::exit(1);
+    }
+}
+
+/// Diagnostic log: stderr (invisible in the GUI subsystem) plus an
+/// append-only file at `%TEMP%\factory-tray.log`.
+#[cfg(windows)]
+fn tlog(msg: String) {
+    use std::io::Write;
+    eprintln!("[factory-tray] {msg}");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("factory-tray.log"))
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// Pump queued Win32 messages on this thread. The tray icon's hidden
+/// window belongs to the thread that created it (main), and tray-icon
+/// shows the context menu / fires click events from its window
+/// procedure — those only run while we dispatch here.
+#[cfg(windows)]
+fn pump_messages() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    };
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
 }
 
@@ -283,8 +324,8 @@ fn post_control(api: &str, path: &str, body: serde_json::Value) {
         req = req.set("Authorization", &format!("Bearer {t}"));
     }
     match req.send_string(&body.to_string()) {
-        Ok(_) => eprintln!("[factory-tray] POST {path} ok"),
-        Err(e) => eprintln!("[factory-tray] POST {path} failed: {e}"),
+        Ok(_) => tlog(format!("POST {path} ok")),
+        Err(e) => tlog(format!("POST {path} failed: {e}")),
     }
 }
 
@@ -295,8 +336,8 @@ fn open_board(api: &str) {
         .args(["url.dll,FileProtocolHandler", api])
         .spawn()
     {
-        Ok(_) => eprintln!("[factory-tray] opened {api}"),
-        Err(e) => eprintln!("[factory-tray] failed to open browser: {e}"),
+        Ok(_) => tlog(format!("opened {api}")),
+        Err(e) => tlog(format!("failed to open browser: {e}")),
     }
 }
 
@@ -306,7 +347,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     use tray_icon::{TrayIconBuilder, TrayIconEvent};
 
     let api = api_base();
-    eprintln!("[factory-tray] polling {api}/api/status");
+    tlog(format!("polling {api}/api/status"));
 
     let status_item = MenuItem::new("Factory: …", false, None);
     let metrics_item = MenuItem::new("CPU — · RAM —", false, None);
@@ -334,6 +375,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_tooltip("agent-factory tray")
         .with_icon(make_icon(initial.dot_color()))
         .build()?;
+    // Show the context menu on right-click (also the default; be explicit).
+    tray.set_show_menu_on_right_click(true);
 
     let menu_receiver = MenuEvent::receiver();
     let tray_receiver = TrayIconEvent::receiver();
@@ -346,6 +389,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut next_poll = Instant::now(); // poll immediately
 
     loop {
+        // Dispatch tray window messages (right-click menu, clicks, timers);
+        // without pumping, tray-icon's window procedure never runs.
+        pump_messages();
+
         // Menu actions.
         match menu_receiver.try_recv() {
             Ok(event) => match event.id.as_ref() {
@@ -363,14 +410,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     next_poll = Instant::now();
                 }
                 "quit" => {
-                    eprintln!("[factory-tray] quitting");
+                    tlog("quitting".to_string());
                     std::process::exit(0);
                 }
                 _ => {}
             },
             Err(e) if e.is_empty() => {}
             Err(e) if e.is_disconnected() => {
-                eprintln!("[factory-tray] menu event channel closed");
+                tlog("menu event channel closed".to_string());
                 break;
             }
             Err(_) => {}
@@ -389,7 +436,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             status = fetch_status(&api);
             let state = display_state(status.as_ref());
             if last_state != Some(state) {
-                eprintln!("[factory-tray] state {} -> {}", last_state.map(|s| s.label()).unwrap_or("start"), state.label());
+                tlog(format!("state {} -> {}", last_state.map(|s| s.label()).unwrap_or("start"), state.label()));
                 let _ = tray.set_icon(Some(make_icon(state.dot_color())));
                 last_state = Some(state);
             }

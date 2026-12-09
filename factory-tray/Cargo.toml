@@ -14,3 +14,5 @@ ureq = { version = "2", features = ["json"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.28"
+# Win32 message pump for the tray icon window (see main.rs header).
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
