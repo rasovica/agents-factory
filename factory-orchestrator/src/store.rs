@@ -295,6 +295,57 @@ impl Store {
         })
     }
 
+    /// Hard-delete a ticket and everything scoped to it: the ticket row,
+    /// its chat, designs (`{ticket}:{version}` keys), runs (+ handoffs +
+    /// token-index entries), and events belonging to those runs. The
+    /// caller handles on-disk artifacts (worktree, chat images).
+    pub fn delete_ticket(&self, ticket_id: &str) -> Result<()> {
+        let run_ids: Vec<String> = self
+            .runs_for_ticket(ticket_id)?
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        let run_set: std::collections::HashSet<&str> =
+            run_ids.iter().map(|s| s.as_str()).collect();
+        let mut event_keys = Vec::new();
+        for (k, b) in self.list(EVENTS)? {
+            if let Ok(e) = dec::<RunEvent>(&b) {
+                if run_set.contains(e.run_id.as_str()) {
+                    event_keys.push(k);
+                }
+            }
+        }
+        let mut token_keys = Vec::new();
+        for (k, b) in self.list(TOKEN_INDEX)? {
+            if run_set.contains(String::from_utf8_lossy(&b).as_ref()) {
+                token_keys.push(k);
+            }
+        }
+        let prefix = format!("{ticket_id}:");
+        let mut design_keys = Vec::new();
+        for (k, _) in self.list(DESIGNS)? {
+            if k.starts_with(&prefix) {
+                design_keys.push(k);
+            }
+        }
+        for k in event_keys {
+            self.delete(EVENTS, &k)?;
+        }
+        for k in token_keys {
+            self.delete(TOKEN_INDEX, &k)?;
+        }
+        for id in &run_ids {
+            self.delete(HANDOFFS, id)?;
+            self.delete(RUNS, id)?;
+        }
+        for k in design_keys {
+            self.delete(DESIGNS, &k)?;
+        }
+        self.delete(CHAT, ticket_id)?;
+        self.delete(TICKETS, ticket_id)?;
+        Ok(())
+    }
+
     // ── prompt versions ──
     pub fn put_prompt(&self, p: &PromptVersion) -> Result<()> {
         self.put(PROMPTS, &p.id, &enc(p)?)

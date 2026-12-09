@@ -13,7 +13,7 @@ use axum::extract::{Form, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Json, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use chrono::Utc;
 use futures_util::StreamExt;
@@ -305,7 +305,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         // REST tickets
         .route("/api/tickets", post(create_ticket).get(list_tickets))
-        .route("/api/tickets/{id}", get(get_ticket))
+        .route("/api/tickets/{id}", get(get_ticket).delete(delete_ticket_ep))
         .route("/api/tickets/{id}/grill", get(grill_questions))
         .route("/api/tickets/{id}/answer", post(answer_question))
         .route("/api/tickets/{id}/grill-complete", post(grill_complete))
@@ -380,6 +380,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/ui/tickets/{id}/resume", post(ui_resume))
         .route("/ui/tickets/{id}/retry", post(ui_retry))
         .route("/ui/tickets/{id}/discard", post(ui_discard))
+        .route("/ui/tickets/{id}/delete", post(ui_delete_ticket))
         .route("/ui/tickets/{id}/cancel", post(ui_cancel))
         .route("/ui/tickets/{id}/note", post(ui_note))
         .route("/ui/tickets/{id}/chat", post(ui_chat_send))
@@ -738,6 +739,28 @@ fn do_discard(state: &AppState, ticket: &Ticket) -> Result<(), ApiError> {
         let _ = gitdrv::discard_worktree(std::path::Path::new(&p.path), &ticket.id);
     }
     log_human_event(state, &ticket.id, "preserved work discarded by human (worktree+branch removed)", true);
+    Ok(())
+}
+
+/// Hard-delete a ticket: worktree/branch, chat images on disk, and all
+/// store rows scoped to it. Refuses while the ticket's pipeline is the
+/// busy one (cancel the run first).
+async fn do_delete_ticket(state: &AppState, ticket: &Ticket) -> Result<(), ApiError> {
+    let busy = state.busy_ticket.lock().await.clone();
+    if busy.as_deref() == Some(ticket.id.as_str()) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "ticket is currently running — cancel the run before deleting it",
+        ));
+    }
+    do_discard(state, ticket)?;
+    let img_dir = chat_images_dir(state).join(&ticket.id);
+    let _ = std::fs::remove_dir_all(&img_dir);
+    state
+        .store
+        .delete_ticket(&ticket.id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.broadcast(&ticket.id, "", "ticket deleted by human", true);
     Ok(())
 }
 
@@ -1123,6 +1146,17 @@ async fn discard_ep(State(state): State<AppState>, headers: HeaderMap, Path(id):
     let t = load_ticket(&state, &id)?;
     do_discard(&state, &t)?;
     Ok(Json(t))
+}
+
+async fn delete_ticket_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_human(&state, &headers)?;
+    let t = load_ticket(&state, &id)?;
+    do_delete_ticket(&state, &t).await?;
+    Ok(Json(json!({"deleted": id})))
 }
 
 async fn cancel_ep(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Ticket>, ApiError> {
@@ -2816,6 +2850,21 @@ async fn ui_discard(
     ticket_main_html(&state, &id).await
 }
 
+async fn ui_delete_ticket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<(HeaderMap, Html<String>), ApiError> {
+    require_human(&state, &headers)?;
+    let t = load_ticket(&state, &id)?;
+    do_delete_ticket(&state, &t).await?;
+    let mut out = HeaderMap::new();
+    if let Ok(v) = "/".parse() {
+        out.insert("HX-Redirect", v);
+    }
+    Ok((out, Html(String::new())))
+}
+
 async fn ui_cancel(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3603,6 +3652,144 @@ mod profile_file_tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK, "agent fetch of human example");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delete_ticket_removes_ticket_and_history() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!("factory-test-del-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::state::Config {
+            bind: "127.0.0.1:4319".parse().unwrap(),
+            db_path: dir.join("factory.redb"),
+            keys_path: dir.join("router-keys.json"),
+            container_mode: crate::podman::ContainerMode::Local,
+            agent_bin: std::path::PathBuf::new(),
+            access_token: None,
+            concurrency: 1,
+        };
+        let state = crate::bootstrap(config).expect("bootstrap");
+        let store = state.store.clone();
+        let app = build_app(state);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"proj","path":"/tmp/proj"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let project_id = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let ticket = Ticket::new("t-del", "Junk ticket", &project_id, Size::S, Priority::Low);
+        store.put_ticket(&ticket).unwrap();
+        store
+            .append_chat(&new_chat_message(
+                "t-del",
+                "You",
+                None,
+                None,
+                None,
+                ChatKind::Message,
+                "hello".into(),
+                None,
+            ))
+            .unwrap();
+        store
+            .put_design(&Design {
+                version: 1,
+                ticket_id: "t-del".into(),
+                kind: DesignKind::Lightweight,
+                summary: "spec".into(),
+                decisions: vec![],
+                api_notes: String::new(),
+                visual_mock: None,
+                created_at: Utc::now(),
+            })
+            .unwrap();
+        let plain = crate::tokens::generate_token();
+        let run = factory_domain::Run {
+            id: "run-del-1".into(),
+            ticket_id: "t-del".into(),
+            role: AgentRole::Dev,
+            agent_id: "dev-1".into(),
+            token_hash: crate::tokens::hash_token(&plain),
+            status: RunStatus::Blocked,
+            steps: 1,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost: 0.0,
+            started_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.put_run(&run).unwrap();
+        store
+            .add_event(&RunEvent {
+                id: "ev-del-1".into(),
+                run_id: "run-del-1".into(),
+                kind: RunEventKind::Blocked,
+                message: "boom".into(),
+                timestamp: Utc::now(),
+            })
+            .unwrap();
+        store
+            .put_handoff("run-del-1", &json!({"summary": "did a thing"}))
+            .unwrap();
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/tickets/t-del")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "delete endpoint");
+
+        assert!(store.get_ticket("t-del").unwrap().is_none(), "ticket row gone");
+        assert!(store.chat_for_ticket("t-del").unwrap().is_empty(), "chat gone");
+        assert!(store.latest_design("t-del").unwrap().is_none(), "design gone");
+        assert!(store.runs_for_ticket("t-del").unwrap().is_empty(), "runs gone");
+        assert!(store.events_for_ticket("t-del").unwrap().is_empty(), "events gone");
+        assert!(store.get_handoff("run-del-1").unwrap().is_none(), "handoff gone");
+        assert!(
+            store
+                .run_id_for_token_hash(&crate::tokens::hash_token(&plain))
+                .unwrap()
+                .is_none(),
+            "token index gone"
+        );
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/tickets/t-del")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

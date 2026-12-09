@@ -740,6 +740,14 @@ fn actions_section(d: &TicketPageData) -> String {
         }
         _ => {}
     }
+    // Hard delete (ticket + history + worktree) — hidden while a run is
+    // live; the server also refuses with 409 in that case.
+    if !matches!(t.stage, Stage::Dev | Stage::Qa | Stage::FixLoop) {
+        buttons.push_str(&format!(
+            r##"<form hx-post="/ui/tickets/{tid}/delete" hx-confirm="Delete this ticket and all its history? This cannot be undone."><button id="btn-delete-{tid}" class="danger" type="submit">Delete ticket</button></form>"##,
+            tid = t.id
+        ));
+    }
     if buttons.is_empty() {
         return String::new();
     }
