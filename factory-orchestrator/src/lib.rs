@@ -4,6 +4,7 @@
 pub mod gitdrv;
 pub mod hr;
 pub mod pm;
+pub mod pm_log;
 pub mod podman;
 pub mod scheduler;
 pub mod server;

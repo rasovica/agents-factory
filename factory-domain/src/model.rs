@@ -375,6 +375,34 @@ pub struct ChatMessage {
     pub timestamp: DateTime<Utc>,
 }
 
+/// What sort of turn a PM-log message is. `Message` is an ordinary
+/// human/PM turn (including grill questions and answers); `TicketCreated`
+/// marks the handoff notice linking the log to the new board ticket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PmLogKind {
+    Message,
+    TicketCreated,
+}
+
+/// One turn in a project's permanent PM-chat log (`/pm`): human messages,
+/// PM grill questions/answers/decisions, and ticket-created notices.
+/// Persisted in redb (one log per project) so the whole intake
+/// conversation survives restarts. `author` follows the ticket-chat
+/// display convention: "You" for the human, "PM" for the PM.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PmLogMessage {
+    pub id: String,
+    pub project_id: String,
+    pub author: String,
+    pub kind: PmLogKind,
+    pub text: String,
+    /// Set on `TicketCreated` turns: the ticket this turn created.
+    pub ticket_id: Option<String>,
+    /// Frontier question this turn asks/answers (e.g. "q-criteria").
+    pub question_id: Option<String>,
+    pub timestamp: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RunEventKind {
     StageChanged,

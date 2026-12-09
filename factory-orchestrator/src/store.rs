@@ -10,8 +10,8 @@ use chrono::{DateTime, Utc};
 use redb::{Database, ReadableTable, TableDefinition};
 
 use factory_domain::{
-    Account, Agent, ChatMessage, Design, Project, PromptVersion, Run, RunEvent, Ticket,
-    UsageRecord,
+    Account, Agent, ChatMessage, Design, PmLogMessage, Project, PromptVersion, Run, RunEvent,
+    Ticket, UsageRecord,
 };
 
 const TICKETS: TableDefinition<&str, &[u8]> = TableDefinition::new("tickets");
@@ -27,6 +27,8 @@ const TOKEN_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("token_in
 const HANDOFFS: TableDefinition<&str, &[u8]> = TableDefinition::new("handoffs");
 /// ticket_id -> Vec<ChatMessage> JSON (the ticket's conversation).
 const CHAT: TableDefinition<&str, &[u8]> = TableDefinition::new("ticket_chat");
+/// project_id -> Vec<PmLogMessage> JSON (the permanent per-project PM log).
+const PM_LOG: TableDefinition<&str, &[u8]> = TableDefinition::new("pm_log");
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -73,6 +75,7 @@ impl Store {
             let _ = write.open_table(TOKEN_INDEX).map_err(|e| StoreError::Redb(e.to_string()))?;
             let _ = write.open_table(HANDOFFS).map_err(|e| StoreError::Redb(e.to_string()))?;
             let _ = write.open_table(CHAT).map_err(|e| StoreError::Redb(e.to_string()))?;
+            let _ = write.open_table(PM_LOG).map_err(|e| StoreError::Redb(e.to_string()))?;
         }
         write.commit().map_err(|e| StoreError::Redb(e.to_string()))?;
         Ok(Store { db })
@@ -290,6 +293,30 @@ impl Store {
     }
     pub fn chat_for_ticket(&self, ticket_id: &str) -> Result<Vec<ChatMessage>> {
         Ok(match self.get(CHAT, ticket_id)? {
+            Some(b) => dec(&b)?,
+            None => Vec::new(),
+        })
+    }
+
+    // ── permanent per-project PM log ──
+    /// Append one turn to a project's PM log (insertion order kept).
+    /// Completed turns persist in redb and survive restarts.
+    pub fn append_pm_log(&self, msg: &PmLogMessage) -> Result<()> {
+        let mut v = self.pm_log_for_project(&msg.project_id)?;
+        v.push(msg.clone());
+        self.put(PM_LOG, &msg.project_id, &enc(&v)?)
+    }
+    /// Append many turns at once (e.g. seeding a project's log).
+    pub fn append_pm_log_many(&self, project_id: &str, msgs: &[PmLogMessage]) -> Result<()> {
+        if msgs.is_empty() {
+            return Ok(());
+        }
+        let mut v = self.pm_log_for_project(project_id)?;
+        v.extend(msgs.iter().cloned());
+        self.put(PM_LOG, project_id, &enc(&v)?)
+    }
+    pub fn pm_log_for_project(&self, project_id: &str) -> Result<Vec<PmLogMessage>> {
+        Ok(match self.get(PM_LOG, project_id)? {
             Some(b) => dec(&b)?,
             None => Vec::new(),
         })

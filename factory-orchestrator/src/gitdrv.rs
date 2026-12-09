@@ -134,9 +134,16 @@ pub fn merge_branch(repo: &Path, ticket_id: &str) -> Result<String> {
     let current = run_git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     let main_branch = if current.trim() == "HEAD" { "main".to_string() } else { current.trim().to_string() };
     run_git(repo, &["checkout", &main_branch])?;
+    // Identity flags are required here too: a bare `git merge` in a
+    // mirror repo with no configured user fails with "empty ident
+    // name" and the ticket silently never lands on the main branch.
     let out = run_git(
         repo,
-        &["merge", "--no-ff", "-m", &format!("factory: merge {ticket_id} ({branch})"), &branch],
+        &[
+            "-c", "user.name=agent-factory",
+            "-c", "user.email=factory@local",
+            "merge", "--no-ff", "-m", &format!("factory: merge {ticket_id} ({branch})"), &branch,
+        ],
     )?;
     Ok(out)
 }

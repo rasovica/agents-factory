@@ -22,8 +22,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use factory_domain::{
-    Account, Agent, AgentRole, ChatKind, ChatMessage, Design, DesignKind, Priority, Project,
-    Profile, RunEvent, RunEventKind, RunStatus, RunTokenInfo, Size, Stage, StageEvent, Ticket,
+    Account, Agent, AgentRole, ChatKind, ChatMessage, Design, DesignKind, PmLogKind, PmLogMessage,
+    Priority, Project, Profile, RunEvent, RunEventKind, RunStatus, RunTokenInfo, Size, Stage,
+    StageEvent, Ticket,
 };
 use factory_router::{PoolAccount, RouterError};
 
@@ -191,6 +192,34 @@ fn post_chat(state: &AppState, msg: ChatMessage) {
     state.broadcast(&msg.ticket_id, msg.run_id.as_deref().unwrap_or(""), &msg.text, true);
 }
 
+/// Append one completed turn to the project's permanent PM log (redb;
+/// survives restarts). Delegates construction to `pm_log` helpers
+/// where possible via `append_pm_turn`; failures are logged, never
+/// fatal to the in-memory grill (the draft stays usable this session).
+fn append_pm_turn(
+    state: &AppState,
+    project_id: &str,
+    author: &str,
+    kind: PmLogKind,
+    text: impl Into<String>,
+    ticket_id: Option<&str>,
+    question_id: Option<&str>,
+) {
+    let msg = PmLogMessage {
+        id: Uuid::new_v4().to_string(),
+        project_id: project_id.to_string(),
+        author: author.to_string(),
+        kind,
+        text: text.into(),
+        ticket_id: ticket_id.map(str::to_string),
+        question_id: question_id.map(str::to_string),
+        timestamp: Utc::now(),
+    };
+    if let Err(e) = crate::pm_log::append(&state.store, &msg) {
+        eprintln!("persisting PM log turn failed: {e}");
+    }
+}
+
 fn agent_display_name(state: &AppState, agent_id: &str) -> String {
     state
         .store
@@ -338,6 +367,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/projects", post(create_project).get(list_projects))
         .route("/api/projects/{id}/profile/confirm", post(confirm_profile_ep))
         .route("/api/projects/{id}/setup-team", post(setup_team_ep))
+        .route("/api/projects/{id}/pm-log", get(list_pm_log_ep))
         .route("/api/agents", post(create_agent).get(list_agents_ep))
         // Router
         .route("/api/router/accounts", post(add_account).get(list_accounts))
@@ -2431,11 +2461,32 @@ async fn ui_create_ticket(
 #[derive(Deserialize)]
 struct PmQuery {
     draft: Option<String>,
+    project: Option<String>,
+}
+
+/// REST: the permanent per-project PM log (API-first mirror of `/pm`).
+async fn list_pm_log_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_human(&state, &headers)?;
+    let log = crate::pm_log::log_for_project(&state.store, &id);
+    Ok(Json(serde_json::to_value(&log).unwrap_or_else(|_| json!([]))))
 }
 
 async fn pm_chat_data(
     state: &AppState,
     draft_id: Option<&str>,
+    error: Option<String>,
+) -> templates::PmChatData {
+    pm_chat_data_for_project(state, draft_id, None, error).await
+}
+
+async fn pm_chat_data_for_project(
+    state: &AppState,
+    draft_id: Option<&str>,
+    log_project: Option<&str>,
     error: Option<String>,
 ) -> templates::PmChatData {
     let projects = state.store.list_projects().unwrap_or_default();
@@ -2448,6 +2499,23 @@ async fn pm_chat_data(
         list.sort_by(|a, b| a.1.cmp(&b.1));
         let mine = draft_id.and_then(|id| map.get(id).cloned());
         (list, mine)
+    };
+    // Permanent per-project log: explicit ?project= pick, else the
+    // draft's project, else the first project.
+    let (log, log_project_id, log_project_name) = {
+        let pid = log_project
+            .filter(|id| projects.iter().any(|p| &p.id == id))
+            .map(|s| s.to_string())
+            .or_else(|| mine.as_ref().map(|d| d.ticket.project_id.clone()))
+            .or_else(|| projects.first().map(|p| p.id.clone()));
+        match pid {
+            Some(pid) => {
+                let name = projects.iter().find(|p| p.id == pid).map(|p| p.name.clone()).unwrap_or_else(|| pid.clone());
+                let log = crate::pm_log::log_for_project(&state.store, &pid);
+                (log, Some(pid), name)
+            }
+            None => (Vec::new(), None, String::new()),
+        }
     };
     let draft = mine.map(|d| {
         let project_name = projects
@@ -2472,7 +2540,7 @@ async fn pm_chat_data(
             next_question,
         }
     });
-    templates::PmChatData { error, projects, drafts, draft }
+    templates::PmChatData { error, projects, drafts, draft, log, log_project_id, log_project_name }
 }
 
 async fn pm_chat_page_ep(
@@ -2481,7 +2549,7 @@ async fn pm_chat_page_ep(
     Query(q): Query<PmQuery>,
 ) -> Result<Html<String>, ApiError> {
     require_human(&state, &headers)?;
-    let data = pm_chat_data(&state, q.draft.as_deref(), None).await;
+    let data = pm_chat_data_for_project(&state, q.draft.as_deref(), q.project.as_deref(), None).await;
     Ok(Html(templates::pm_chat_page(&data)))
 }
 
@@ -2510,15 +2578,21 @@ async fn ui_pm_chat_start(
     // The PM estimates: placeholders first, then its own call from the
     // brief + hint + the project's existing tickets (spec §4). The
     // human can re-triage later on the ticket page.
-    let mut ticket = Ticket::new(Uuid::new_v4().to_string(), title, project_id, Size::M, Priority::Normal);
+    let mut ticket = Ticket::new(Uuid::new_v4().to_string(), title.clone(), project_id.clone(), Size::M, Priority::Normal);
     let mut history: Vec<state::ChatTurn> = Vec::new();
+    // Permanent PM log: the human's opening turns are completed turns,
+    // persisted immediately (unfinished drafts stay ephemeral, but the
+    // log keeps this conversation across restarts).
+    append_pm_turn(&state, &project_id, "You", PmLogKind::Message, format!("Title: {title}"), None, None);
     if let Some(d) = non_empty(&form.description) {
         let _ = pm::apply_answer(&mut ticket, "q-description", &d);
         history.push(state::ChatTurn::You(format!("Description: {d}")));
+        append_pm_turn(&state, &project_id, "You", PmLogKind::Message, format!("Description: {d}"), None, Some("q-description"));
     }
     let hint = non_empty(&form.hint).unwrap_or_default();
     if !hint.is_empty() {
         history.push(state::ChatTurn::You(format!("Hint for the PM: {hint}")));
+        append_pm_turn(&state, &project_id, "You", PmLogKind::Message, format!("Hint for the PM: {hint}"), None, None);
     }
     let project_tickets: Vec<Ticket> = state
         .store
@@ -2530,11 +2604,17 @@ async fn ui_pm_chat_start(
     let est = pm::estimate(&ticket, &project_tickets, &hint);
     ticket.size = est.size;
     ticket.priority = est.priority;
-    history.push(state::ChatTurn::Pm(format!(
+    let estimate_text = format!(
         "{est} You can re-triage size/priority on the ticket page any time.",
         est = est.why
-    )));
+    );
+    history.push(state::ChatTurn::Pm(estimate_text.clone()));
+    append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, estimate_text, None, None);
     pm::refresh_checklist(&mut ticket);
+    // First frontier question fires inline into the permanent log too.
+    if let Some(q) = pm::frontier_questions(&ticket).into_iter().next() {
+        append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, q.text.clone(), None, Some(&q.id));
+    }
     let id = ticket.id.clone();
     state
         .pm_drafts
@@ -2560,10 +2640,14 @@ async fn ui_pm_chat_answer(
     require_human(&state, &headers)?;
     let mut error: Option<String> = None;
     let mut missing = false;
+    // Completed exchange to log once the draft lock is released:
+    // (project_id, PM question, human answer, next PM question).
+    let mut logged: Option<(String, String, String, Option<(String, String)>)> = None;
     {
         let mut drafts = state.pm_drafts.lock().await;
         match drafts.get_mut(&id) {
             Some(draft) => {
+                let project_id = draft.ticket.project_id.clone();
                 let qtext = pm::frontier_questions(&draft.ticket)
                     .iter()
                     .find(|q| q.id == form.question_id)
@@ -2571,8 +2655,14 @@ async fn ui_pm_chat_answer(
                     .unwrap_or_else(|| form.question_id.clone());
                 match pm::apply_answer(&mut draft.ticket, &form.question_id, &form.answer) {
                     Ok(()) => {
-                        draft.history.push(state::ChatTurn::Pm(qtext));
-                        draft.history.push(state::ChatTurn::You(form.answer.trim().to_string()));
+                        let answer = form.answer.trim().to_string();
+                        draft.history.push(state::ChatTurn::Pm(qtext.clone()));
+                        draft.history.push(state::ChatTurn::You(answer.clone()));
+                        let next = pm::frontier_questions(&draft.ticket)
+                            .into_iter()
+                            .next()
+                            .map(|q| (q.id, q.text));
+                        logged = Some((project_id, qtext, answer, next));
                     }
                     Err(e) => error = Some(e),
                 }
@@ -2581,6 +2671,15 @@ async fn ui_pm_chat_answer(
                 missing = true;
                 error = Some("This grill draft no longer exists (the factory may have restarted) — start again.".into());
             }
+        }
+    }
+    if let Some((project_id, _qtext, answer, next)) = logged {
+        // The PM question was already logged when it fired (at start or
+        // as the previous answer's "next" turn); log the human answer
+        // and the next PM question that this answer triggers.
+        append_pm_turn(&state, &project_id, "You", PmLogKind::Message, answer, None, Some(&form.question_id));
+        if let Some((qid, qtext)) = next {
+            append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, qtext, None, Some(&qid));
         }
     }
     let data = pm_chat_data(&state, if missing { None } else { Some(&id) }, error).await;
@@ -2640,6 +2739,11 @@ async fn finalize_pm_draft(state: &AppState, id: &str) -> Result<Ticket, ApiErro
         })
         .collect();
     let _ = state.store.append_chat_many(&ticket.id, &seed);
+    // Permanent PM log: handoff notice linking to the new board ticket.
+    let notice = crate::pm_log::ticket_created(&ticket.project_id, &ticket.id, &ticket.title);
+    if let Err(e) = crate::pm_log::append(&state.store, &notice) {
+        eprintln!("persisting PM log ticket-created turn failed: {e}");
+    }
     state.broadcast(&ticket.id, "", "ticket created via PM chat", true);
     Ok(ticket)
 }
@@ -2695,19 +2799,26 @@ async fn ui_pm_chat_skip(
     require_human(&state, &headers)?;
     let case = form.reason.trim().to_string();
     let mut missing = false;
+    let mut logged: Option<(String, String, String)> = None;
     {
         let mut drafts = state.pm_drafts.lock().await;
         match drafts.get_mut(&id) {
             Some(d) => {
                 let decision = pm::evaluate_skip(&d.ticket, &case);
-                d.history.push(state::ChatTurn::You(format!("Can we create it anyway? {case}")));
+                let case_text = format!("Can we create it anyway? {case}");
+                d.history.push(state::ChatTurn::You(case_text.clone()));
                 d.history.push(state::ChatTurn::Pm(decision.message.clone()));
                 if decision.approved {
                     d.ticket.override_skip = Some(decision.recorded(&case));
                 }
+                logged = Some((d.ticket.project_id.clone(), case_text, decision.message.clone()));
             }
             None => missing = true,
         }
+    }
+    if let Some((project_id, case_text, decision_text)) = logged {
+        append_pm_turn(&state, &project_id, "You", PmLogKind::Message, case_text, None, Some("q-skip"));
+        append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, decision_text, None, Some("q-skip"));
     }
     if missing {
         let data = pm_chat_data(

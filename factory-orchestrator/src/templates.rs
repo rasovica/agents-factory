@@ -16,7 +16,8 @@
 use std::collections::HashMap;
 
 use factory_domain::{
-    Agent, ChatMessage, Priority, Project, PromptVersion, RunEvent, Size, Stage, Ticket,
+    Agent, ChatMessage, PmLogKind, PmLogMessage, Priority, Project, PromptVersion, RunEvent, Size,
+    Stage, Ticket,
 };
 use factory_router::AccountView;
 
@@ -418,6 +419,12 @@ pub struct PmChatData {
     /// In-progress drafts awaiting answers: (draft id, ticket title).
     pub drafts: Vec<(String, String)>,
     pub draft: Option<PmDraftView>,
+    /// The selected project's permanent PM log (persisted in redb).
+    pub log_project_id: Option<String>,
+    /// Display name of the log's project (falls back to its id).
+    pub log_project_name: String,
+    /// Completed turns of the permanent per-project PM log, oldest first.
+    pub log: Vec<PmLogMessage>,
 }
 
 #[derive(Clone, Debug)]
@@ -444,7 +451,82 @@ pub fn pm_chat_main(data: &PmChatData) -> String {
         None => pm_start_html(data),
         Some(d) => pm_draft_html(d),
     };
-    format!(r##"<div id="pm-main"><h1>PM chat</h1>{banner}{body}</div>"##)
+    let log = pm_log_html(data);
+    format!(r##"<div id="pm-main"><h1>PM chat</h1>{banner}{log}{body}</div>"##)
+}
+
+/// The permanent per-project PM conversation: human turns, PM grill
+/// questions/answers/decisions, and ticket-created notices linking to
+/// the created ticket. Rendered above the (ephemeral) grill draft so
+/// the log is the conversation and the draft is just the current
+/// in-flight grill within it. Labelled controls + visible focus only.
+fn pm_log_html(data: &PmChatData) -> String {
+    let mut s = String::from(
+        r##"<section aria-labelledby="pm-log-h"><h2 id="pm-log-h">PM conversation log</h2>"##,
+    );
+    match &data.log_project_id {
+        None => {
+            s.push_str(r##"<p class="meta">One permanent conversation per project — add a project below and your PM chats will be kept here, across restarts.</p>"##);
+        }
+        Some(pid) => {
+            let name = if data.log_project_name.trim().is_empty() {
+                pid.as_str()
+            } else {
+                data.log_project_name.as_str()
+            };
+            s.push_str(&format!(
+                r##"<p class="meta">Permanent conversation for <strong>{}</strong>: human turns, PM grill turns and ticket-created notices, kept across restarts. Start a new ticket below — the PM grills inline in this same log.</p>"##,
+                esc(name)
+            ));
+            if !data.projects.is_empty() {
+                let mut opts = String::new();
+                for p in &data.projects {
+                    let sel = if p.id == *pid { " selected" } else { "" };
+                    opts.push_str(&format!(
+                        r##"<option value="{}"{sel}>{}</option>"##,
+                        esc(&p.id),
+                        esc(&p.name)
+                    ));
+                }
+                s.push_str(&format!(
+                    r##"<form method="get" action="/pm"><label for="pm-log-project">Project</label><select id="pm-log-project" name="project">{opts}</select><div class="actions"><button id="btn-pm-log-project" type="submit">Show project log</button></div></form>"##,
+                    opts = opts
+                ));
+            }
+            if data.log.is_empty() {
+                s.push_str(r##"<p class="meta">No conversation yet for this project. Start a ticket below — its grill turns will be recorded here permanently.</p>"##);
+            } else {
+                s.push_str(r##"<div class="chat" role="log" aria-label="Permanent PM conversation log">"##);
+                for m in &data.log {
+                    let cls = if m.author == "PM" { "bb bb-pm" } else { "bb bb-you" };
+                    let when = m.timestamp.format("%Y-%m-%d %H:%M UTC").to_string();
+                    let mut extra = String::new();
+                    if m.kind == PmLogKind::TicketCreated {
+                        extra.push_str(
+                            r##"<p><span class="chip chip-done"><span aria-hidden="true">✓</span> Ticket created</span></p>"##,
+                        );
+                        if let Some(tid) = &m.ticket_id {
+                            extra.push_str(&format!(
+                                r##"<p><a href="/tickets/{tid}">Open ticket {tid}</a></p>"##,
+                                tid = esc(tid)
+                            ));
+                        }
+                    }
+                    s.push_str(&format!(
+                        r##"<div class="{cls}"><p class="bb-who">{author}</p><p>{text}</p>{extra}<p class="meta">{when}</p></div>"##,
+                        cls = cls,
+                        author = esc(&m.author),
+                        text = esc(&m.text),
+                        extra = extra,
+                        when = esc(&when)
+                    ));
+                }
+                s.push_str("</div>");
+            }
+        }
+    }
+    s.push_str("</section>");
+    s
 }
 
 fn pm_start_html(data: &PmChatData) -> String {
