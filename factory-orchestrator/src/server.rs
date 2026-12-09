@@ -1,0 +1,1881 @@
+//! Axum server: REST/JSON API (single source of truth, spec §3),
+//! OpenAI-compatible proxy endpoint, capability-scoped run endpoints,
+//! SSE live feed with polling fallback, and the accessible HTMX UI.
+//!
+//! Bind 127.0.0.1 only; non-loopback requires FACTORY_ACCESS_TOKEN (§10).
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::time::Duration;
+
+use axum::extract::{Form, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{Html, IntoResponse, Json};
+use axum::routing::{get, post};
+use axum::Router;
+use chrono::Utc;
+use futures_util::StreamExt;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+use factory_domain::{
+    Account, Agent, AgentRole, Design, DesignKind, Priority, Project, Profile, RunEvent,
+    RunEventKind, RunStatus, RunTokenInfo, Size, Stage, StageEvent, Ticket,
+};
+use factory_router::{PoolAccount, RouterError};
+
+use crate::gitdrv;
+use crate::hr;
+use crate::pm;
+use crate::scheduler;
+use crate::state::{self, AppState};
+use crate::templates;
+use crate::tokens;
+
+pub const HTMX_JS: &str = include_str!("../static/htmx.min.js");
+
+type ApiError = (StatusCode, Json<Value>);
+
+fn err(status: StatusCode, msg: impl Into<String>) -> ApiError {
+    (status, Json(json!({"error": msg.into()})))
+}
+
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    let v = headers
+        .get(axum::http::header::AUTHORIZATION)?
+        .to_str()
+        .ok()?;
+    v.strip_prefix("Bearer ").map(|s| s.to_string())
+}
+
+fn human_ok(state: &AppState, headers: &HeaderMap) -> bool {
+    match &state.config.access_token {
+        None => true,
+        Some(t) => bearer(headers).map(|b| &b == t).unwrap_or(false),
+    }
+}
+
+fn require_human(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    if human_ok(state, headers) {
+        Ok(())
+    } else {
+        Err(err(StatusCode::UNAUTHORIZED, "missing or invalid access token"))
+    }
+}
+
+fn run_info(state: &AppState, headers: &HeaderMap, cap: &str) -> Result<RunTokenInfo, ApiError> {
+    let token = bearer(headers).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "missing run token"))?;
+    tokens::validate(&state.store, &token, cap).map_err(|e| match e {
+        tokens::AuthError::MissingCapability(c) => {
+            err(StatusCode::FORBIDDEN, format!("run token lacks capability '{c}'"))
+        }
+        tokens::AuthError::RunInactive => err(StatusCode::FORBIDDEN, "run is not active"),
+        other => err(StatusCode::UNAUTHORIZED, other.to_string()),
+    })
+}
+
+fn load_ticket(state: &AppState, id: &str) -> Result<Ticket, ApiError> {
+    state
+        .store
+        .get_ticket(id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "ticket not found"))
+}
+
+fn log_human_event(state: &AppState, ticket_id: &str, message: &str, milestone: bool) {
+    let run_id = state
+        .store
+        .runs_for_ticket(ticket_id)
+        .unwrap_or_default()
+        .last()
+        .map(|r| r.id.clone())
+        .unwrap_or_default();
+    let ev = RunEvent {
+        id: Uuid::new_v4().to_string(),
+        run_id: run_id.clone(),
+        kind: RunEventKind::StepStarted,
+        message: format!("Human: {message}"),
+        timestamp: Utc::now(),
+    };
+    let _ = state.store.add_event(&ev);
+    state.broadcast(ticket_id, &run_id, &format!("Human: {message}"), milestone);
+}
+
+fn usage_aggregates(state: &AppState) -> (Vec<(String, u64, u64, f64)>, Vec<(String, u64, u64, f64)>, (u64, u64, f64)) {
+    let mut records = state.store.list_usage().unwrap_or_default();
+    // Include live ledger records not yet persisted.
+    let persisted: std::collections::HashSet<String> = records
+        .iter()
+        .map(|r| format!("{}:{}:{}:{}", r.run_id, r.account_id, r.model, r.timestamp.timestamp()))
+        .collect();
+    for r in state.router.ledger.all() {
+        let key = format!("{}:{}:{}:{}", r.run_id, r.account_id, r.model, r.timestamp.timestamp());
+        if !persisted.contains(&key) {
+            records.push(r);
+        }
+    }
+    let mut by_acct: HashMap<String, (u64, u64, f64)> = HashMap::new();
+    let mut by_model: HashMap<String, (u64, u64, f64)> = HashMap::new();
+    let (mut ti, mut to, mut tc) = (0u64, 0u64, 0.0f64);
+    for r in &records {
+        let e = by_acct.entry(r.account_id.clone()).or_default();
+        e.0 += r.input_tokens;
+        e.1 += r.output_tokens;
+        e.2 += r.cost;
+        let m = by_model.entry(r.model.clone()).or_default();
+        m.0 += r.input_tokens;
+        m.1 += r.output_tokens;
+        m.2 += r.cost;
+        ti += r.input_tokens;
+        to += r.output_tokens;
+        tc += r.cost;
+    }
+    let mut a: Vec<(String, u64, u64, f64)> = by_acct.into_iter().map(|(k, v)| (k, v.0, v.1, v.2)).collect();
+    a.sort_by(|x, y| x.0.cmp(&y.0));
+    let mut m: Vec<(String, u64, u64, f64)> = by_model.into_iter().map(|(k, v)| (k, v.0, v.1, v.2)).collect();
+    m.sort_by(|x, y| x.0.cmp(&y.0));
+    (a, m, (ti, to, tc))
+}
+
+fn persist_new_usage(state: &AppState, before: usize) {
+    let all = state.router.ledger.all();
+    for rec in all.iter().skip(before) {
+        let _ = state.store.add_usage(rec);
+    }
+}
+
+fn parse_role(s: &str) -> Option<AgentRole> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "pm" => Some(AgentRole::Pm),
+        "designer" => Some(AgentRole::Designer),
+        "dev" => Some(AgentRole::Dev),
+        "qa" => Some(AgentRole::Qa),
+        "devops" => Some(AgentRole::DevOps),
+        "hr" => Some(AgentRole::Hr),
+        _ => None,
+    }
+}
+
+fn parse_design_kind(s: &str) -> DesignKind {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "full" => DesignKind::Full,
+        "lightweight" | "light" | "technical" => DesignKind::Lightweight,
+        _ => DesignKind::Skipped,
+    }
+}
+
+fn advance_machine(state: &AppState, ticket: &mut Ticket, event: StageEvent) -> Result<Stage, ApiError> {
+    let budget = scheduler::effective_budget(state, ticket);
+    let mut machine = factory_domain::StageMachine::new(ticket.clone(), budget);
+    machine.current = ticket.stage;
+    // Seed fix rounds from prior QA failures on this ticket.
+    machine.fix_rounds = count_qa_failures(state, &ticket.id);
+    let stage = machine
+        .advance(event)
+        .map_err(|e| err(StatusCode::CONFLICT, format!("{:?}", e)))?;
+    *ticket = machine.ticket.clone();
+    ticket.stage = stage;
+    state
+        .store
+        .put_ticket(ticket)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(stage)
+}
+
+fn count_qa_failures(state: &AppState, ticket_id: &str) -> usize {
+    let mut n = 0;
+    for run in state.store.runs_for_ticket(ticket_id).unwrap_or_default() {
+        if run.role == AgentRole::Qa {
+            if let Ok(Some(h)) = state.store.get_handoff(&run.id) {
+                if h.get("passed").and_then(|v| v.as_bool()) == Some(false) {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+pub fn build_app(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/chat/completions", post(chat_completions))
+        // REST tickets
+        .route("/api/tickets", post(create_ticket).get(list_tickets))
+        .route("/api/tickets/{id}", get(get_ticket))
+        .route("/api/tickets/{id}/grill", get(grill_questions))
+        .route("/api/tickets/{id}/answer", post(answer_question))
+        .route("/api/tickets/{id}/grill-complete", post(grill_complete))
+        .route("/api/tickets/{id}/override-skip", post(override_skip))
+        .route("/api/tickets/{id}/design", post(submit_design))
+        .route("/api/tickets/{id}/approve-design", post(approve_design))
+        .route("/api/tickets/{id}/run-designer", post(run_designer_ep))
+        .route("/api/tickets/{id}/pause", post(pause_ep))
+        .route("/api/tickets/{id}/resume", post(resume_ep))
+        .route("/api/tickets/{id}/retry", post(retry_ep))
+        .route("/api/tickets/{id}/discard", post(discard_ep))
+        .route("/api/tickets/{id}/cancel", post(cancel_ep))
+        .route("/api/tickets/{id}/note", post(note_ep))
+        .route("/api/tickets/{id}/human-approve", post(human_approve_ep))
+        .route("/api/tickets/{id}/human-discard", post(human_discard_ep))
+        .route("/api/tickets/{id}/profile-proposal", post(profile_proposal_ep))
+        .route("/api/tickets/{id}/events", get(ticket_events_ep))
+        // Runs (agent, capability-scoped)
+        .route("/api/runs/{id}/progress", post(run_progress_ep))
+        .route("/api/runs/{id}/comment", post(run_comment_ep))
+        .route("/api/runs/{id}/block", post(run_block_ep))
+        .route("/api/runs/{id}/handoff", post(run_handoff_ep))
+        .route("/api/runs/{id}/propose-prompt", post(run_propose_prompt_ep))
+        .route("/api/runs/{id}/control", get(run_control_ep))
+        // Projects / agents
+        .route("/api/projects", post(create_project).get(list_projects))
+        .route("/api/projects/{id}/profile/confirm", post(confirm_profile_ep))
+        .route("/api/agents", post(create_agent).get(list_agents_ep))
+        // Router
+        .route("/api/router/accounts", post(add_account).get(list_accounts))
+        .route("/api/router/accounts/{id}/test", post(test_account))
+        .route("/api/router/accounts/{id}/enable", post(enable_account))
+        .route("/api/router/accounts/{id}/disable", post(disable_account))
+        .route("/api/router/chains", post(set_chain_ep))
+        .route("/api/router/usage", get(router_usage_ep))
+        // HR prompts
+        .route("/api/prompts", get(list_prompts_ep))
+        .route("/api/prompts/{id}/approve", post(approve_prompt_ep))
+        .route("/api/prompts/{id}/rollback", post(rollback_prompt_ep))
+        // SSE live feed
+        .route("/events", get(sse_events))
+        // Pages
+        .route("/", get(board_page_ep))
+        .route("/partials/board", get(board_partial_ep))
+        .route("/tickets/{id}", get(ticket_page_ep))
+        .route("/agents", get(agents_page_ep))
+        .route("/router", get(router_page_ep))
+        .route("/projects", get(projects_page_ep))
+        // UI form actions
+        .route("/ui/tickets/create", post(ui_create_ticket))
+        .route("/ui/tickets/{id}/answer", post(ui_answer))
+        .route("/ui/tickets/{id}/grill-complete", post(ui_grill_complete))
+        .route("/ui/tickets/{id}/override-skip", post(ui_override_skip))
+        .route("/ui/tickets/{id}/approve-design", post(ui_approve_design))
+        .route("/ui/tickets/{id}/run-designer", post(ui_run_designer))
+        .route("/ui/tickets/{id}/pause", post(ui_pause))
+        .route("/ui/tickets/{id}/resume", post(ui_resume))
+        .route("/ui/tickets/{id}/retry", post(ui_retry))
+        .route("/ui/tickets/{id}/discard", post(ui_discard))
+        .route("/ui/tickets/{id}/cancel", post(ui_cancel))
+        .route("/ui/tickets/{id}/note", post(ui_note))
+        .route("/ui/tickets/{id}/human-approve", post(ui_human_approve))
+        .route("/ui/tickets/{id}/human-discard", post(ui_human_discard))
+        .route("/ui/router/accounts", post(ui_add_account))
+        .route("/ui/router/accounts/{id}/enable", post(ui_enable_account))
+        .route("/ui/router/accounts/{id}/disable", post(ui_disable_account))
+        .route("/ui/router/accounts/{id}/test", post(ui_test_account))
+        .route("/ui/projects", post(ui_create_project))
+        .route("/ui/projects/{id}/devops", post(ui_devops_project))
+        .route("/ui/prompts/{id}/approve", post(ui_approve_prompt))
+        .route("/ui/prompts/{id}/rollback", post(ui_rollback_prompt))
+        // Static (vendored, served locally — no runtime CDN)
+        .route("/static/app.css", get(static_css))
+        .route("/static/htmx.min.js", get(static_htmx))
+        .with_state(state)
+}
+
+async fn health(State(state): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "bind": state.config.bind.to_string(),
+        "concurrency": state.config.concurrency,
+        "container_mode": format!("{:?}", state.config.container_mode),
+        "podman_available": crate::podman::podman_available().await,
+    }))
+}
+
+async fn static_css() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        templates::CSS,
+    )
+}
+
+async fn static_htmx() -> impl IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        HTMX_JS,
+    )
+}
+
+async fn sse_events(State(state): State<AppState>) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.events_tx.subscribe();
+    let stream = tokio_stream::wrappers::BroadcastStream::new(rx)
+        .filter_map(|r| async move { r.ok() })
+        .map(|payload| Ok::<Event, Infallible>(Event::default().data(payload)));
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
+}
+
+pub async fn serve(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
+    state.config.check_bind_safety()?;
+    let app = build_app(state.clone());
+    scheduler::spawn_scheduler(state.clone()).await;
+    let listener = tokio::net::TcpListener::bind(state.config.bind).await?;
+    eprintln!("agent-factory listening on http://{}", state.config.bind);
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+// ─────────────────────── chat proxy ───────────────────────
+
+async fn chat_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let token_str = bearer(&headers).ok_or_else(|| err(StatusCode::UNAUTHORIZED, "missing run token"))?;
+    let info: RunTokenInfo = if let Some(t) = &state.config.access_token {
+        if &token_str == t {
+            RunTokenInfo { run_id: "cli".into(), role: AgentRole::Pm, ticket_id: String::new(), capabilities: vec!["chat".into()] }
+        } else {
+            run_info(&state, &headers, "chat")?
+        }
+    } else {
+        run_info(&state, &headers, "chat")?
+    };
+    let size = if info.ticket_id.is_empty() {
+        Size::M
+    } else {
+        state.store.get_ticket(&info.ticket_id).ok().flatten().map(|t| t.size).unwrap_or(Size::M)
+    };
+    let before = state.router.ledger.all().len();
+    match state.router.chat_completions(&info, size, body).await {
+        Ok(resp) => {
+            persist_new_usage(&state, before);
+            Ok(Json(resp))
+        }
+        Err(RouterError::SecretBlocked) => {
+            Err(err(StatusCode::FORBIDDEN, "secret pattern detected in outbound request; blocked before provider call"))
+        }
+        Err(RouterError::NoAccountAvailable) => {
+            Err(err(StatusCode::SERVICE_UNAVAILABLE, "no available account for tier"))
+        }
+        Err(RouterError::Provider { status, body }) => {
+            Err(err(StatusCode::BAD_GATEWAY, format!("provider error {status}: {body}")))
+        }
+        Err(RouterError::Transport(m)) => Err(err(StatusCode::BAD_GATEWAY, m)),
+    }
+}
+
+// ─────────────────────── ticket actions (shared REST/UI) ───────────────────────
+
+fn do_answer(state: &AppState, ticket: &mut Ticket, question_id: &str, answer: &str) -> Result<(), ApiError> {
+    pm::apply_answer(ticket, question_id, answer)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    state.store.put_ticket(ticket).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(())
+}
+
+fn do_grill_complete(state: &AppState, ticket: &mut Ticket) -> Result<(), ApiError> {
+    pm::refresh_checklist(ticket);
+    if !ticket.can_handoff() {
+        return Err(err(StatusCode::CONFLICT, "PM checklist not met: criteria must be testable and project/size/constraints set (or use override-skip)"));
+    }
+    if ticket.stage == Stage::Intake {
+        advance_machine(state, ticket, StageEvent::GrillComplete)?;
+    }
+    if ticket.stage == Stage::NeedsGrilling {
+        advance_machine(state, ticket, StageEvent::GrillComplete)?;
+    }
+    Ok(())
+}
+
+fn do_override_skip(state: &AppState, ticket: &mut Ticket, reason: &str) -> Result<(), ApiError> {
+    if reason.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "override-skip requires a reason"));
+    }
+    ticket.override_skip = Some(reason.to_string());
+    state.store.put_ticket(ticket).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    log_human_event(state, &ticket.id, &format!("grilling override-skipped: {reason}"), true);
+    do_grill_complete(state, ticket)
+}
+
+fn do_approve_design(state: &AppState, ticket: &mut Ticket) -> Result<(), ApiError> {
+    match ticket.stage {
+        Stage::DesignReview | Stage::DesignPending => {
+            advance_machine(state, ticket, StageEvent::DesignApproved)?;
+            log_human_event(state, &ticket.id, "design approved — ticket is Ready", true);
+            Ok(())
+        }
+        _ => Err(err(StatusCode::CONFLICT, "ticket is not awaiting design approval")),
+    }
+}
+
+async fn do_pause(state: &AppState, ticket: &Ticket) -> Result<(), ApiError> {
+    state.paused.lock().await.insert(ticket.id.clone());
+    log_human_event(state, &ticket.id, "run paused (takes effect at next step boundary)", true);
+    Ok(())
+}
+
+async fn do_resume(state: &AppState, ticket: &mut Ticket) -> Result<(), ApiError> {
+    state.paused.lock().await.remove(&ticket.id);
+    if ticket.stage == Stage::Blocked {
+        ticket.stage = Stage::Ready;
+        ticket.updated_at = Utc::now();
+        state.store.put_ticket(ticket).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        log_human_event(state, &ticket.id, "resumed — preserved worktree/branch reused, ticket Ready", true);
+        state.broadcast(&ticket.id, "", "resumed", true);
+    } else {
+        log_human_event(state, &ticket.id, "run resumed", true);
+    }
+    Ok(())
+}
+
+fn do_retry(state: &AppState, ticket: &mut Ticket) -> Result<(), ApiError> {
+    if ticket.stage != Stage::Blocked {
+        return Err(err(StatusCode::CONFLICT, "only Blocked tickets can be retried"));
+    }
+    ticket.stage = Stage::Ready;
+    ticket.updated_at = Utc::now();
+    state.store.put_ticket(ticket).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    log_human_event(state, &ticket.id, "retry requested — ticket Ready (preserved worktree reused)", true);
+    Ok(())
+}
+
+fn do_discard(state: &AppState, ticket: &Ticket) -> Result<(), ApiError> {
+    if let Ok(Some(p)) = state.store.get_project(&ticket.project_id) {
+        let _ = gitdrv::discard_worktree(std::path::Path::new(&p.path), &ticket.id);
+    }
+    log_human_event(state, &ticket.id, "preserved work discarded by human (worktree+branch removed)", true);
+    Ok(())
+}
+
+async fn do_cancel(state: &AppState, ticket: &Ticket) -> Result<(), ApiError> {
+    state.cancelled.lock().await.insert(ticket.id.clone());
+    state.paused.lock().await.remove(&ticket.id);
+    let busy = state.busy_ticket.lock().await.clone();
+    if busy.as_deref() == Some(ticket.id.as_str()) {
+        if let Some(mut child) = state.current_child.lock().await.take() {
+            let _ = child.kill().await;
+        }
+    }
+    log_human_event(state, &ticket.id, "run cancelled by human", true);
+    Ok(())
+}
+
+async fn do_note(state: &AppState, ticket: &Ticket, text: &str) -> Result<(), ApiError> {
+    if text.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "note text is required"));
+    }
+    let mut map = state.pending_notes.lock().await;
+    map.insert(ticket.id.clone(), text.to_string());
+    drop(map);
+    log_human_event(state, &ticket.id, "steering note queued for the running agent", false);
+    Ok(())
+}
+
+fn do_human_approve(state: &AppState, ticket: &mut Ticket) -> Result<(), ApiError> {
+    if ticket.stage != Stage::HumanReview {
+        return Err(err(StatusCode::CONFLICT, "ticket is not in human review"));
+    }
+    advance_machine(state, ticket, StageEvent::HumanApproved)?;
+    scheduler::merge_and_finish(state, ticket, "");
+    log_human_event(state, &ticket.id, "human approved at exception gate — merged, Done", true);
+    Ok(())
+}
+
+fn do_human_discard(state: &AppState, ticket: &mut Ticket) -> Result<(), ApiError> {
+    if ticket.stage != Stage::HumanReview {
+        return Err(err(StatusCode::CONFLICT, "ticket is not in human review"));
+    }
+    advance_machine(state, ticket, StageEvent::HumanDiscarded)?;
+    log_human_event(state, &ticket.id, "human discarded at exception gate — Blocked (work preserved)", true);
+    Ok(())
+}
+
+// ─────────────────────── REST: tickets ───────────────────────
+
+#[derive(Deserialize)]
+struct CreateTicketReq {
+    title: String,
+    project_id: String,
+    description: Option<String>,
+    size: Option<String>,
+    priority: Option<String>,
+    constraints: Option<String>,
+    non_goals: Option<String>,
+    acceptance_criteria: Option<Vec<String>>,
+}
+
+fn create_ticket_internal(state: &AppState, req: &CreateTicketReq) -> Result<Ticket, ApiError> {
+    if req.title.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "title is required"));
+    }
+    if req.project_id.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "project_id is required"));
+    }
+    let size = req
+        .size
+        .as_deref()
+        .map(Size::parse)
+        .unwrap_or(Some(Size::M))
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "size must be S, M or L"))?;
+    let priority = match req.priority.as_deref() {
+        Some("Low") => Priority::Low,
+        Some("High") => Priority::High,
+        Some("Urgent") => Priority::Urgent,
+        _ => Priority::Normal,
+    };
+    let mut t = Ticket::new(Uuid::new_v4().to_string(), req.title.clone(), req.project_id.clone(), size, priority);
+    if let Some(d) = &req.description {
+        t.description = d.clone();
+    }
+    if let Some(c) = &req.constraints {
+        t.constraints = c.clone();
+    }
+    if let Some(n) = &req.non_goals {
+        t.non_goals = n.clone();
+    }
+    if let Some(c) = &req.acceptance_criteria {
+        t.acceptance_criteria = c.clone();
+    }
+    pm::refresh_checklist(&mut t);
+    state.store.put_ticket(&t).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state.broadcast(&t.id, "", "ticket created", true);
+    Ok(t)
+}
+
+async fn create_ticket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateTicketReq>,
+) -> Result<(StatusCode, Json<Ticket>), ApiError> {
+    require_human(&state, &headers)?;
+    let t = create_ticket_internal(&state, &req)?;
+    Ok((StatusCode::CREATED, Json(t)))
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    project: Option<String>,
+}
+
+async fn list_tickets(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<Vec<Ticket>>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut tickets = state.store.list_tickets().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some(p) = &q.project {
+        tickets.retain(|t| &t.project_id == p);
+    }
+    Ok(Json(tickets))
+}
+
+async fn get_ticket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Ticket>, ApiError> {
+    if !human_ok(&state, &headers) {
+        // Agent read: run token with ticket:read capability.
+        let info = run_info(&state, &headers, "ticket:read")?;
+        if info.ticket_id != id {
+            return Err(err(StatusCode::FORBIDDEN, "run token is scoped to a different ticket"));
+        }
+    }
+    Ok(Json(load_ticket(&state, &id)?))
+}
+
+async fn grill_questions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_human(&state, &headers)?;
+    let t = load_ticket(&state, &id)?;
+    Ok(Json(json!({
+        "questions": pm::frontier_questions(&t),
+        "checklist_met": t.pm_checklist_met,
+        "can_handoff": t.can_handoff(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct AnswerReq {
+    question_id: String,
+    answer: String,
+}
+
+async fn answer_question(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<AnswerReq>,
+) -> Result<Json<Ticket>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_answer(&state, &mut t, &req.question_id, &req.answer)?;
+    Ok(Json(t))
+}
+
+async fn grill_complete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Ticket>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_grill_complete(&state, &mut t)?;
+    Ok(Json(t))
+}
+
+#[derive(Deserialize)]
+struct ReasonReq {
+    reason: String,
+}
+
+async fn override_skip(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ReasonReq>,
+) -> Result<Json<Ticket>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_override_skip(&state, &mut t, &req.reason)?;
+    Ok(Json(t))
+}
+
+async fn submit_design(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Design>, ApiError> {
+    // Agent token (design:submit) or human.
+    if !human_ok(&state, &headers) {
+        let info = run_info(&state, &headers, "design:submit")?;
+        if info.ticket_id != id {
+            return Err(err(StatusCode::FORBIDDEN, "run token is scoped to a different ticket"));
+        }
+    }
+    let mut t = load_ticket(&state, &id)?;
+    let version = (state.store.design_count(&id).unwrap_or(0) + 1) as u32;
+    let design = Design {
+        version,
+        ticket_id: id.clone(),
+        kind: parse_design_kind(body.get("kind").and_then(|v| v.as_str()).unwrap_or("lightweight")),
+        summary: body.get("summary").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        decisions: body
+            .get("decisions")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default(),
+        api_notes: body.get("api_notes").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        visual_mock: body.get("visual_mock").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        created_at: Utc::now(),
+    };
+    state.store.put_design(&design).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if t.stage == Stage::DesignPending {
+        let _ = advance_machine(&state, &mut t, StageEvent::DesignComplete);
+    }
+    log_human_event(&state, &id, &format!("design v{version} submitted — awaiting your approval"), true);
+    Ok(Json(design))
+}
+
+async fn approve_design(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Ticket>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_approve_design(&state, &mut t)?;
+    Ok(Json(t))
+}
+
+async fn run_designer_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_human(&state, &headers)?;
+    let _ = load_ticket(&state, &id)?;
+    tokio::spawn(scheduler::run_designer_once(state.clone(), id.clone()));
+    Ok(Json(json!({"started": true, "ticket_id": id})))
+}
+
+async fn pause_ep(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Ticket>, ApiError> {
+    require_human(&state, &headers)?;
+    let t = load_ticket(&state, &id)?;
+    do_pause(&state, &t).await?;
+    Ok(Json(t))
+}
+
+async fn resume_ep(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Ticket>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_resume(&state, &mut t).await?;
+    Ok(Json(t))
+}
+
+async fn retry_ep(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Ticket>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_retry(&state, &mut t)?;
+    Ok(Json(t))
+}
+
+async fn discard_ep(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Ticket>, ApiError> {
+    require_human(&state, &headers)?;
+    let t = load_ticket(&state, &id)?;
+    do_discard(&state, &t)?;
+    Ok(Json(t))
+}
+
+async fn cancel_ep(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Ticket>, ApiError> {
+    require_human(&state, &headers)?;
+    let t = load_ticket(&state, &id)?;
+    do_cancel(&state, &t).await?;
+    Ok(Json(t))
+}
+
+#[derive(Deserialize)]
+struct NoteReq {
+    text: String,
+}
+
+async fn note_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<NoteReq>,
+) -> Result<Json<Ticket>, ApiError> {
+    require_human(&state, &headers)?;
+    let t = load_ticket(&state, &id)?;
+    do_note(&state, &t, &req.text).await?;
+    Ok(Json(t))
+}
+
+async fn human_approve_ep(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Ticket>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_human_approve(&state, &mut t)?;
+    Ok(Json(t))
+}
+
+async fn human_discard_ep(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<Ticket>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_human_discard(&state, &mut t)?;
+    Ok(Json(t))
+}
+
+async fn profile_proposal_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if !human_ok(&state, &headers) {
+        let info = run_info(&state, &headers, "project:profile:propose")?;
+        if info.ticket_id != id {
+            return Err(err(StatusCode::FORBIDDEN, "run token is scoped to a different ticket"));
+        }
+    }
+    let t = load_ticket(&state, &id)?;
+    let _ = state.store.put_handoff(&format!("profile:{}", t.project_id), &body);
+    log_human_event(&state, &id, "DevOps proposed project profile — awaiting your confirmation", true);
+    Ok(Json(json!({"ok": true, "proposal": body})))
+}
+
+async fn ticket_events_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<RunEvent>>, ApiError> {
+    if !human_ok(&state, &headers) {
+        let info = run_info(&state, &headers, "ticket:read")?;
+        if info.ticket_id != id {
+            return Err(err(StatusCode::FORBIDDEN, "run token is scoped to a different ticket"));
+        }
+    }
+    let _ = load_ticket(&state, &id)?;
+    let events = state.store.events_for_ticket(&id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(events))
+}
+
+// ─────────────────────── REST: runs (agent, capability-scoped) ───────────────────────
+
+#[derive(Deserialize)]
+struct MessageReq {
+    message: Option<String>,
+    text: Option<String>,
+    reason: Option<String>,
+}
+
+fn load_run(state: &AppState, id: &str) -> Result<factory_domain::Run, ApiError> {
+    state.store.get_run(id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "run not found"))
+}
+
+fn authorized_run(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: &str,
+    cap: &str,
+) -> Result<(factory_domain::Run, RunTokenInfo), ApiError> {
+    let info = run_info(state, headers, cap)?;
+    if info.run_id != id {
+        return Err(err(StatusCode::FORBIDDEN, "run token is scoped to a different run"));
+    }
+    let run = load_run(state, id)?;
+    Ok((run, info))
+}
+
+fn record_run_event(
+    state: &AppState,
+    run: &factory_domain::Run,
+    kind: RunEventKind,
+    message: &str,
+    milestone: bool,
+) {
+    let ev = RunEvent {
+        id: Uuid::new_v4().to_string(),
+        run_id: run.id.clone(),
+        kind,
+        message: message.to_string(),
+        timestamp: Utc::now(),
+    };
+    let _ = state.store.add_event(&ev);
+    state.broadcast(&run.ticket_id, &run.id, message, milestone);
+}
+
+async fn run_progress_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MessageReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (mut run, _info) = authorized_run(&state, &headers, &id, "run:progress")?;
+    run.steps += 1;
+    run.updated_at = Utc::now();
+    state.store.put_run(&run).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some(m) = req.message.as_deref().filter(|m| !m.trim().is_empty()) {
+        record_run_event(&state, &run, RunEventKind::StepStarted, m, false);
+    }
+    Ok(Json(json!({"ok": true, "steps": run.steps})))
+}
+
+async fn run_comment_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MessageReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (run, _info) = authorized_run(&state, &headers, &id, "run:comment")?;
+    let text = req.text.as_deref().or(req.message.as_deref()).unwrap_or("");
+    if text.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "comment text is required"));
+    }
+    record_run_event(&state, &run, RunEventKind::StepCompleted, &format!("Comment: {text}"), false);
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn run_block_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<MessageReq>,
+) -> Result<Json<Value>, ApiError> {
+    let (mut run, _info) = authorized_run(&state, &headers, &id, "run:block")?;
+    let reason = req.reason.as_deref().or(req.message.as_deref()).filter(|r| !r.trim().is_empty())
+        .unwrap_or("blocked by agent");
+    run.status = RunStatus::Blocked;
+    run.updated_at = Utc::now();
+    state.store.put_run(&run).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // Scheduler reads the last Blocked event message as the blocker reason.
+    record_run_event(&state, &run, RunEventKind::Blocked, reason, true);
+    Ok(Json(json!({"ok": true, "blocked": reason})))
+}
+
+async fn run_handoff_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let (mut run, _info) = authorized_run(&state, &headers, &id, "run:handoff")?;
+    state.store.put_handoff(&run.id, &body)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    run.status = RunStatus::Succeeded;
+    run.updated_at = Utc::now();
+    state.store.put_run(&run).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let summary = body.get("summary").and_then(|v| v.as_str()).unwrap_or("handoff submitted");
+    record_run_event(&state, &run, RunEventKind::StepCompleted, summary, true);
+    Ok(Json(json!({"ok": true})))
+}
+
+async fn run_propose_prompt_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let (run, info) = authorized_run(&state, &headers, &id, "prompt:propose")?;
+    let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if content.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "prompt content is required"));
+    }
+    let role = body.get("role").and_then(|v| v.as_str())
+        .and_then(parse_role).unwrap_or(info.role.clone());
+    let rationale = body.get("rationale").and_then(|v| v.as_str()).unwrap_or("");
+    let proposal = hr::propose_prompt(role, content, rationale);
+    state.store.put_prompt(&proposal)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    record_run_event(&state, &run, RunEventKind::StepCompleted,
+        &format!("HR prompt proposal submitted for {} — awaiting human approval", proposal.agent_role.as_str()), true);
+    Ok(Json(json!({"ok": true, "prompt_id": proposal.id})))
+}
+
+async fn run_control_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let (run, _info) = authorized_run(&state, &headers, &id, "run:progress")?;
+    let paused = {
+        let g = state.paused.lock().await;
+        g.contains(&run.ticket_id)
+    };
+    let note = {
+        let mut map = state.pending_notes.lock().await;
+        map.remove(&run.ticket_id)
+    };
+    let cancelled = {
+        let g = state.cancelled.lock().await;
+        g.contains(&run.ticket_id)
+    };
+    Ok(Json(json!({
+        "paused": paused,
+        "cancelled": cancelled,
+        "note": note,
+    })))
+}
+
+// ─────────────────────── REST: projects ───────────────────────
+
+#[derive(Deserialize)]
+struct CreateProjectReq {
+    name: String,
+    path: String,
+    image: Option<String>,
+    test_command: Option<String>,
+    lint_command: Option<String>,
+}
+
+fn default_profile(image: Option<String>, test_command: Option<String>, lint_command: Option<String>) -> Profile {
+    Profile {
+        image: image.filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "localhost/agent-factory-base:v1".to_string()),
+        test_command: test_command.unwrap_or_default(),
+        lint_command: lint_command.unwrap_or_default(),
+        budgets: factory_domain::BudgetConfig::for_size(Size::M),
+        model_policy: factory_domain::ModelPolicy::default(),
+    }
+}
+
+fn create_project_internal(state: &AppState, req: &CreateProjectReq) -> Result<Project, ApiError> {
+    if req.name.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "name is required"));
+    }
+    if req.path.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "path is required"));
+    }
+    let p = Project {
+        id: Uuid::new_v4().to_string(),
+        name: req.name.trim().to_string(),
+        path: req.path.trim().to_string(),
+        profile: default_profile(req.image.clone(), req.test_command.clone(), req.lint_command.clone()),
+    };
+    state.store.put_project(&p).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(p)
+}
+
+async fn create_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateProjectReq>,
+) -> Result<(StatusCode, Json<Project>), ApiError> {
+    require_human(&state, &headers)?;
+    let p = create_project_internal(&state, &req)?;
+    Ok((StatusCode::CREATED, Json(p)))
+}
+
+async fn list_projects(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<Project>>, ApiError> {
+    require_human(&state, &headers)?;
+    let projects = state.store.list_projects().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(projects))
+}
+
+async fn confirm_profile_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Project>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut p = state.store.get_project(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "project not found"))?;
+    if let Some(v) = body.get("image").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+        p.profile.image = v.to_string();
+    }
+    if let Some(v) = body.get("test_command").and_then(|v| v.as_str()) {
+        p.profile.test_command = v.to_string();
+    }
+    if let Some(v) = body.get("lint_command").and_then(|v| v.as_str()) {
+        p.profile.lint_command = v.to_string();
+    }
+    state.store.put_project(&p).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(p))
+}
+
+// ─────────────────────── REST: agents ───────────────────────
+
+#[derive(Deserialize)]
+struct CreateAgentReq {
+    name: String,
+    role: String,
+    project_id: String,
+    stack_fit: Option<serde_json::Value>,
+    tools: Option<Vec<String>>,
+}
+
+async fn create_agent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateAgentReq>,
+) -> Result<(StatusCode, Json<Agent>), ApiError> {
+    require_human(&state, &headers)?;
+    if req.name.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "name is required"));
+    }
+    let role = parse_role(&req.role)
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "role must be pm, designer, dev, qa, devops or hr"))?;
+    let stack_fit: Vec<String> = match &req.stack_fit {
+        Some(serde_json::Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect(),
+        Some(serde_json::Value::String(s)) => s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+        _ => Vec::new(),
+    };
+    let agent = Agent {
+        id: Uuid::new_v4().to_string(),
+        name: req.name.trim().to_string(),
+        role,
+        project_id: req.project_id.clone(),
+        active: true,
+        tools: req.tools.unwrap_or_default(),
+        stack_fit,
+        score: factory_domain::Scorecard { qa_pass_rate: 0.0, tokens_per_success: 0.0, loop_incidents: 0 },
+    };
+    state.store.put_agent(&agent).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok((StatusCode::CREATED, Json(agent)))
+}
+
+async fn list_agents_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<Agent>>, ApiError> {
+    require_human(&state, &headers)?;
+    let agents = state.store.list_agents().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(agents))
+}
+
+// ─────────────────────── REST: router ───────────────────────
+
+#[derive(Deserialize)]
+struct AddAccountReq {
+    name: String,
+    endpoint: String,
+    api_key: String,
+    models: Option<serde_json::Value>,
+}
+
+fn parse_models(v: &Option<serde_json::Value>) -> Vec<String> {
+    match v {
+        Some(serde_json::Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(|s| s.trim().to_string())).filter(|s| !s.is_empty()).collect(),
+        Some(serde_json::Value::String(s)) => s.split(',').map(|x| x.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn add_account_internal(state: &AppState, name: &str, endpoint: &str, api_key: &str, models: Vec<String>) -> Result<factory_router::AccountView, ApiError> {
+    if name.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "name is required"));
+    }
+    if endpoint.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "endpoint is required"));
+    }
+    if api_key.trim().is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "api_key is required"));
+    }
+    let id = Uuid::new_v4().to_string();
+    let first_model = models.first().cloned().unwrap_or_else(|| "default".to_string());
+    let mut acct = PoolAccount::new(&id, name.trim(), endpoint.trim(), api_key);
+    acct.models = models.clone();
+    state.pool.add_account(acct);
+    // Persist key to the host-only keys file (0600); metadata (hashed) to redb.
+    let mut keys = state::load_keys(&state.config.keys_path);
+    keys.insert(id.clone(), api_key.to_string());
+    state::save_keys(&state.config.keys_path, &keys)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let meta = Account {
+        id: id.clone(),
+        name: name.trim().to_string(),
+        endpoint: endpoint.trim().to_string(),
+        api_key_hash: tokens::hash_token(api_key),
+        enabled: true,
+        models: models.clone(),
+        health: factory_domain::AccountHealth::default(),
+        cooldown_until: None,
+    };
+    state.store.put_account(&meta).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // Append to every tier chain (ordered fallback).
+    for role in [AgentRole::Pm, AgentRole::Designer, AgentRole::Dev, AgentRole::Qa, AgentRole::DevOps, AgentRole::Hr] {
+        for size in [Size::S, Size::M, Size::L] {
+            let tier = (role.clone(), size);
+            let mut chain = state.pool.chain(&tier);
+            if !chain.iter().any(|(aid, _)| aid == &id) {
+                chain.push((id.clone(), first_model.clone()));
+            }
+            state.pool.set_chain(tier, chain);
+        }
+    }
+    state.pool.list_views().into_iter().find(|v| v.id == id)
+        .ok_or_else(|| err(StatusCode::INTERNAL_SERVER_ERROR, "account added but not visible"))
+}
+
+async fn add_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AddAccountReq>,
+) -> Result<(StatusCode, Json<factory_router::AccountView>), ApiError> {
+    require_human(&state, &headers)?;
+    let view = add_account_internal(&state, &req.name, &req.endpoint, &req.api_key, parse_models(&req.models))?;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn list_accounts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<factory_router::AccountView>>, ApiError> {
+    require_human(&state, &headers)?;
+    Ok(Json(state.pool.list_views()))
+}
+
+fn set_account_enabled_internal(state: &AppState, id: &str, enabled: bool) -> Result<factory_router::AccountView, ApiError> {
+    if !state.pool.set_enabled(id, enabled) {
+        return Err(err(StatusCode::NOT_FOUND, "account not found"));
+    }
+    let mut metas = state.store.list_accounts().unwrap_or_default();
+    if let Some(meta) = metas.iter_mut().find(|a| a.id == id) {
+        meta.enabled = enabled;
+        let _ = state.store.put_account(meta);
+    }
+    state.pool.list_views().into_iter().find(|v| v.id == id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "account not found"))
+}
+
+async fn enable_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<factory_router::AccountView>, ApiError> {
+    require_human(&state, &headers)?;
+    Ok(Json(set_account_enabled_internal(&state, &id, true)?))
+}
+
+async fn disable_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<factory_router::AccountView>, ApiError> {
+    require_human(&state, &headers)?;
+    Ok(Json(set_account_enabled_internal(&state, &id, false)?))
+}
+
+async fn test_account_impl(state: &AppState, id: &str) -> Result<Value, ApiError> {
+    let acct = state.pool.get(id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "account not found"))?;
+    if acct.api_key.trim().is_empty() {
+        return Ok(json!({"ok": false, "account_id": id, "error": "no API key configured"}));
+    }
+    let url = format!("{}/models", acct.endpoint.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("http client: {e}")))?;
+    match client.get(&url).bearer_auth(&acct.api_key).send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let ok = resp.status().is_success();
+            if ok {
+                state.pool.mark_success(id, Utc::now());
+            } else {
+                state.pool.mark_failure(id, status, Utc::now());
+            }
+            Ok(json!({"ok": ok, "account_id": id, "status": status}))
+        }
+        Err(e) => {
+            state.pool.mark_failure(id, 0, Utc::now());
+            Ok(json!({"ok": false, "account_id": id, "error": e.to_string()}))
+        }
+    }
+}
+
+async fn test_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_human(&state, &headers)?;
+    Ok(Json(test_account_impl(&state, &id).await?))
+}
+
+#[derive(Deserialize)]
+struct ChainEntry {
+    account_id: String,
+    model: String,
+}
+
+#[derive(Deserialize)]
+struct SetChainReq {
+    role: String,
+    size: String,
+    chain: Vec<ChainEntry>,
+}
+
+async fn set_chain_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SetChainReq>,
+) -> Result<Json<Value>, ApiError> {
+    require_human(&state, &headers)?;
+    let role = parse_role(&req.role)
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "role must be pm, designer, dev, qa, devops or hr"))?;
+    let size = Size::parse(&req.size)
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "size must be S, M or L"))?;
+    let chain: Vec<(String, String)> = req.chain.into_iter().map(|e| (e.account_id, e.model)).collect();
+    for (aid, _) in &chain {
+        if state.pool.get(aid).is_none() {
+            return Err(err(StatusCode::BAD_REQUEST, format!("unknown account in chain: {aid}")));
+        }
+    }
+    let size_label = format!("{:?}", size);
+    state.pool.set_chain((role.clone(), size), chain.clone());
+    Ok(Json(json!({"ok": true, "role": role.as_str(), "size": size_label, "chain": chain})))
+}
+
+async fn router_usage_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    require_human(&state, &headers)?;
+    let (by_account, by_model, totals) = usage_aggregates(&state);
+    let map_rows = |rows: Vec<(String, u64, u64, f64)>, key: &str| -> Vec<Value> {
+        rows.into_iter().map(|(id, inp, out, cost)| json!({key: id, "input_tokens": inp, "output_tokens": out, "cost": cost})).collect()
+    };
+    Ok(Json(json!({
+        "by_account": map_rows(by_account, "account_id"),
+        "by_model": map_rows(by_model, "model"),
+        "totals": {"input_tokens": totals.0, "output_tokens": totals.1, "cost": totals.2},
+    })))
+}
+
+// ─────────────────────── REST: HR prompts ───────────────────────
+
+async fn list_prompts_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<factory_domain::PromptVersion>>, ApiError> {
+    require_human(&state, &headers)?;
+    let prompts = state.store.list_prompts().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(prompts))
+}
+
+fn set_prompt_approved(state: &AppState, id: &str, approved: bool) -> Result<factory_domain::PromptVersion, ApiError> {
+    let mut p = state.store.get_prompt(id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "prompt version not found"))?;
+    p.approved = approved;
+    p.approved_at = if approved { Some(Utc::now()) } else { None };
+    state.store.put_prompt(&p).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(p)
+}
+
+async fn approve_prompt_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<factory_domain::PromptVersion>, ApiError> {
+    require_human(&state, &headers)?;
+    Ok(Json(set_prompt_approved(&state, &id, true)?))
+}
+
+async fn rollback_prompt_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<factory_domain::PromptVersion>, ApiError> {
+    require_human(&state, &headers)?;
+    Ok(Json(set_prompt_approved(&state, &id, false)?))
+}
+
+// ─────────────────────── pages ───────────────────────
+
+fn store_err<E: std::fmt::Display>(e: E) -> ApiError {
+    err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+async fn card_infos(
+    state: &AppState,
+    tickets: &[Ticket],
+) -> std::collections::HashMap<String, templates::CardInfo> {
+    let mut map = std::collections::HashMap::new();
+    let paused = state.paused.lock().await.clone();
+    for t in tickets {
+        let events = state.store.events_for_ticket(&t.id).unwrap_or_default();
+        let latest_event = events.last().map(|e| e.message.clone()).unwrap_or_default();
+        let runs = state.store.runs_for_ticket(&t.id).unwrap_or_default();
+        let run_label = runs.last()
+            .map(|r| format!("{} run · {}", r.role.as_str(), format!("{:?}", r.status).to_ascii_lowercase()))
+            .unwrap_or_default();
+        let blocked_reason = if t.stage == Stage::Blocked {
+            events.iter().rev()
+                .find(|e| e.kind == RunEventKind::Blocked)
+                .map(|e| e.message.clone())
+                .unwrap_or_else(|| {
+                    runs.last()
+                        .map(|r| format!("run {} ended as {:?}", r.id, r.status))
+                        .unwrap_or_default()
+                })
+        } else {
+            String::new()
+        };
+        map.insert(t.id.clone(), templates::CardInfo {
+            latest_event,
+            run_label,
+            blocked_reason,
+            paused: paused.contains(&t.id),
+        });
+    }
+    map
+}
+
+fn elapsed_label(run: &factory_domain::Run) -> String {
+    let end = if run.status == RunStatus::Running { Utc::now() } else { run.updated_at };
+    let secs = (end - run.started_at).num_seconds().max(0);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn qa_criteria_for(
+    state: &AppState,
+    ticket: &Ticket,
+) -> Vec<(String, Option<bool>, String)> {
+    let handoff = state.store.runs_for_ticket(&ticket.id).unwrap_or_default()
+        .into_iter().rev()
+        .filter(|r| r.role == AgentRole::Qa)
+        .find_map(|r| state.store.get_handoff(&r.id).ok().flatten());
+    let entries: Vec<(Option<bool>, String)> = match handoff.as_ref()
+        .and_then(|h| h.get("criteria"))
+        .and_then(|c| c.as_array())
+    {
+        Some(arr) => arr.iter().map(|item| {
+            if let Some(s) = item.as_str() {
+                let _ = s;
+                (item.get("passed").and_then(|v| v.as_bool()),
+                 item.get("evidence").and_then(|v| v.as_str()).unwrap_or("").to_string())
+            } else {
+                (item.get("passed").and_then(|v| v.as_bool()),
+                 item.get("evidence").and_then(|v| v.as_str()).unwrap_or("").to_string())
+            }
+        }).collect(),
+        None => Vec::new(),
+    };
+    ticket.acceptance_criteria.iter().enumerate().map(|(i, c)| {
+        let (passed, evidence) = entries.get(i).cloned().unwrap_or((None, String::new()));
+        (c.clone(), passed, evidence)
+    }).collect()
+}
+
+async fn ticket_page_data(state: &AppState, id: &str) -> Result<templates::TicketPageData, ApiError> {
+    let ticket = load_ticket(state, id)?;
+    let budget = scheduler::effective_budget(state, &ticket);
+    let design = state.store.latest_design(id).map_err(store_err)?;
+    let runs = state.store.runs_for_ticket(id).unwrap_or_default();
+    let latest_run = runs.last().cloned();
+    let events = state.store.events_for_ticket(id).map_err(store_err)?;
+    let usage: Vec<factory_domain::UsageRecord> = state.store.list_usage().unwrap_or_default()
+        .into_iter().filter(|u| u.ticket_id == id).collect();
+    let tokens_used: u64 = usage.iter().map(|u| u.input_tokens + u.output_tokens).sum();
+    let (current_agent, current_action, steps_used, elapsed) = match &latest_run {
+        Some(r) => {
+            let name = state.store.get_agent(&r.agent_id).ok().flatten()
+                .map(|a| a.name).unwrap_or_else(|| r.agent_id.clone());
+            let action = events.iter().rev().find(|e| e.run_id == r.id)
+                .map(|e| e.message.clone()).unwrap_or_default();
+            (name, action, r.steps, elapsed_label(r))
+        }
+        None => (String::new(), String::new(), 0, String::new()),
+    };
+    let blocked_reason = if ticket.stage == Stage::Blocked {
+        events.iter().rev().find(|e| e.kind == RunEventKind::Blocked)
+            .map(|e| e.message.clone()).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let diff_stat = match state.store.get_project(&ticket.project_id).ok().flatten() {
+        Some(p) => {
+            let wt = gitdrv::worktree_path(std::path::Path::new(&p.path), &ticket.id);
+            if wt.exists() { gitdrv::diff_stat(&wt) } else { String::new() }
+        }
+        None => String::new(),
+    };
+    let profile_proposal = state.store.get_handoff(&format!("profile:{}", ticket.project_id))
+        .ok().flatten()
+        .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default())
+        .unwrap_or_default();
+    let paused = {
+        let g = state.paused.lock().await;
+        g.contains(&ticket.id)
+    };
+    Ok(templates::TicketPageData {
+        questions: pm::frontier_questions(&ticket).into_iter().map(|q| templates::QuestionView {
+            id: q.id, text: q.text, recommended: q.recommended, field: q.field,
+        }).collect(),
+        qa_criteria: qa_criteria_for(state, &ticket),
+        ticket: ticket.clone(),
+        design_summary: design.as_ref().map(|d| d.summary.clone()).unwrap_or_default(),
+        design_decisions: design.as_ref().map(|d| d.decisions.clone()).unwrap_or_default(),
+        design_api_notes: design.as_ref().map(|d| d.api_notes.clone()).unwrap_or_default(),
+        design_visual_mock: design.as_ref().map(|d| d.visual_mock.clone().unwrap_or_default()).unwrap_or_default(),
+        design_version: design.as_ref().map(|d| d.version).unwrap_or(0),
+        events,
+        current_action,
+        current_agent,
+        steps_used,
+        steps_max: budget.default_steps,
+        tokens_used,
+        tokens_max: budget.default_tokens,
+        elapsed_label: elapsed,
+        diff_stat,
+        blocked_reason,
+        paused,
+        profile_proposal,
+    })
+}
+
+async fn board_page_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let projects = state.store.list_projects().map_err(store_err)?;
+    let tickets = state.store.list_tickets().map_err(store_err)?;
+    let infos = card_infos(&state, &tickets).await;
+    Ok(Html(templates::board_page(&projects, &tickets, &infos)))
+}
+
+async fn board_partial_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let tickets = state.store.list_tickets().map_err(store_err)?;
+    let infos = card_infos(&state, &tickets).await;
+    Ok(Html(templates::board_partial(&tickets, &infos)))
+}
+
+async fn ticket_page_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let data = ticket_page_data(&state, &id).await?;
+    Ok(Html(templates::ticket_page(&data)))
+}
+
+async fn agents_page_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let agents = state.store.list_agents().map_err(store_err)?;
+    let prompts = state.store.list_prompts().map_err(store_err)?;
+    Ok(Html(templates::agents_page(&agents, &prompts)))
+}
+
+async fn router_page_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let accounts = state.pool.list_views();
+    let (by_account, by_model, totals) = usage_aggregates(&state);
+    Ok(Html(templates::router_page(&accounts, &by_account, &by_model, totals)))
+}
+
+async fn projects_page_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let projects = state.store.list_projects().map_err(store_err)?;
+    Ok(Html(templates::projects_page(&projects)))
+}
+
+// ─────────────────────── UI (HTMX form actions) ───────────────────────
+
+async fn ticket_main_html(state: &AppState, id: &str) -> Result<Html<String>, ApiError> {
+    let data = ticket_page_data(state, id).await?;
+    Ok(Html(templates::ticket_main(&data)))
+}
+
+async fn router_main_html(state: &AppState) -> Html<String> {
+    let accounts = state.pool.list_views();
+    let (by_account, by_model, totals) = usage_aggregates(state);
+    Html(templates::router_main(&accounts, &by_account, &by_model, totals))
+}
+
+#[derive(Deserialize)]
+struct UiCreateTicketForm {
+    title: String,
+    project_id: String,
+    description: Option<String>,
+    size: Option<String>,
+    priority: Option<String>,
+    criteria: Option<String>,
+    constraints: Option<String>,
+}
+
+async fn ui_create_ticket(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<UiCreateTicketForm>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let criteria: Vec<String> = form.criteria.as_deref().unwrap_or("")
+        .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    let req = CreateTicketReq {
+        title: form.title,
+        project_id: form.project_id,
+        description: form.description,
+        size: form.size,
+        priority: form.priority,
+        constraints: form.constraints,
+        non_goals: None,
+        acceptance_criteria: Some(criteria),
+    };
+    match create_ticket_internal(&state, &req) {
+        Ok(_) => board_partial_ep(State(state), headers).await,
+        Err(e) => {
+            let tickets = state.store.list_tickets().map_err(store_err)?;
+            let infos = card_infos(&state, &tickets).await;
+            let banner = format!("<p role=\"alert\" class=\"error\">{}</p>", templates::esc(&format!("{:?}", e.1)));
+            Ok(Html(format!("{banner}{}", templates::board_partial(&tickets, &infos))))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct UiAnswerForm {
+    question_id: String,
+    answer: String,
+}
+
+async fn ui_answer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<UiAnswerForm>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_answer(&state, &mut t, &form.question_id, &form.answer)?;
+    ticket_main_html(&state, &id).await
+}
+
+async fn ui_grill_complete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_grill_complete(&state, &mut t)?;
+    ticket_main_html(&state, &id).await
+}
+
+#[derive(Deserialize)]
+struct UiReasonForm {
+    reason: String,
+}
+
+async fn ui_override_skip(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<UiReasonForm>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_override_skip(&state, &mut t, &form.reason)?;
+    ticket_main_html(&state, &id).await
+}
+
+async fn ui_approve_design(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_approve_design(&state, &mut t)?;
+    ticket_main_html(&state, &id).await
+}
+
+async fn ui_run_designer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let _ = load_ticket(&state, &id)?;
+    tokio::spawn(scheduler::run_designer_once(state.clone(), id.clone()));
+    ticket_main_html(&state, &id).await
+}
+
+async fn ui_pause(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let t = load_ticket(&state, &id)?;
+    do_pause(&state, &t).await?;
+    ticket_main_html(&state, &id).await
+}
+
+async fn ui_resume(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_resume(&state, &mut t).await?;
+    ticket_main_html(&state, &id).await
+}
+
+async fn ui_retry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_retry(&state, &mut t)?;
+    ticket_main_html(&state, &id).await
+}
+
+async fn ui_discard(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let t = load_ticket(&state, &id)?;
+    do_discard(&state, &t)?;
+    ticket_main_html(&state, &id).await
+}
+
+async fn ui_cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let t = load_ticket(&state, &id)?;
+    do_cancel(&state, &t).await?;
+    ticket_main_html(&state, &id).await
+}
+
+#[derive(Deserialize)]
+struct UiNoteForm {
+    text: String,
+}
+
+async fn ui_note(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<UiNoteForm>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let t = load_ticket(&state, &id)?;
+    do_note(&state, &t, &form.text).await?;
+    ticket_main_html(&state, &id).await
+}
+
+async fn ui_human_approve(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_human_approve(&state, &mut t)?;
+    ticket_main_html(&state, &id).await
+}
+
+async fn ui_human_discard(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut t = load_ticket(&state, &id)?;
+    do_human_discard(&state, &mut t)?;
+    ticket_main_html(&state, &id).await
+}
+
+#[derive(Deserialize)]
+struct UiAddAccountForm {
+    name: String,
+    endpoint: String,
+    api_key: String,
+    models: Option<String>,
+}
+
+async fn ui_add_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<UiAddAccountForm>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let models: Vec<String> = form.models.as_deref().unwrap_or("")
+        .split(',').map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).collect();
+    add_account_internal(&state, &form.name, &form.endpoint, &form.api_key, models)?;
+    Ok(router_main_html(&state).await)
+}
+
+async fn ui_enable_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    set_account_enabled_internal(&state, &id, true)?;
+    Ok(router_main_html(&state).await)
+}
+
+async fn ui_disable_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    set_account_enabled_internal(&state, &id, false)?;
+    Ok(router_main_html(&state).await)
+}
+
+async fn ui_test_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let _ = test_account_impl(&state, &id).await?;
+    Ok(router_main_html(&state).await)
+}
+
+#[derive(Deserialize)]
+struct UiCreateProjectForm {
+    name: String,
+    path: String,
+    image: Option<String>,
+    test_command: Option<String>,
+    lint_command: Option<String>,
+}
+
+async fn ui_create_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<UiCreateProjectForm>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let req = CreateProjectReq {
+        name: form.name,
+        path: form.path,
+        image: form.image,
+        test_command: form.test_command,
+        lint_command: form.lint_command,
+    };
+    create_project_internal(&state, &req)?;
+    let projects = state.store.list_projects().map_err(store_err)?;
+    Ok(Html(templates::projects_main(&projects)))
+}
+
+async fn ui_devops_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let ticket_id = state.store.list_tickets().unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.project_id == id)
+        .max_by_key(|t| t.updated_at)
+        .map(|t| t.id);
+    if let Some(tid) = ticket_id {
+        tokio::spawn(scheduler::run_devops_once(state.clone(), tid));
+    }
+    let projects = state.store.list_projects().map_err(store_err)?;
+    Ok(Html(templates::projects_main(&projects)))
+}
+
+async fn prompts_fragment_html(state: &AppState) -> Result<Html<String>, ApiError> {
+    let prompts = state.store.list_prompts().map_err(store_err)?;
+    Ok(Html(templates::prompts_fragment(&prompts)))
+}
+
+async fn ui_approve_prompt(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    set_prompt_approved(&state, &id, true)?;
+    prompts_fragment_html(&state).await
+}
+
+async fn ui_rollback_prompt(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    set_prompt_approved(&state, &id, false)?;
+    prompts_fragment_html(&state).await
+}

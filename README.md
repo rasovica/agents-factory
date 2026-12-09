@@ -187,3 +187,61 @@ cannot move Dev cards, QA cannot edit code, etc.).
 5. `README` documents: WSL2+Podman rootless prerequisites, adding accounts
    in the Router page, adding a project (DevOps provisioning), and the
    one-command run (`factory serve` → http://127.0.0.1:<port>).
+
+## Appendix: running locally
+
+### Prerequisites
+
+- **WSL2 + rootless Podman** on the host (Linux/WSL2 recommended):
+  install Podman rootless inside WSL2 and build the base agent image
+  (`localhost/agent-factory-base:v1`, entrypoint `factory-agent`).
+  Agents run as ephemeral containers — one per role-run — with only the
+  ticket worktree bind-mounted at `/work`. No host config, sockets, or
+  provider keys ever enter a container.
+- Without Podman (dev only): set `FACTORY_CONTAINER_MODE=local` to spawn
+  `factory-agent` as a plain subprocess. The factory still binds
+  `127.0.0.1` and still owns all provider keys.
+- Rust stable toolchain + `git` on PATH.
+
+### One-command run
+
+```sh
+cargo build --workspace
+./target/debug/factory serve        # → http://127.0.0.1:4319
+```
+
+`factory serve` binds `127.0.0.1:4319` by default (override with
+`FACTORY_BIND` / `--bind`). A non-loopback bind is refused unless
+`FACTORY_ACCESS_TOKEN` is set. State lives in `.factory-data/`
+(redb database + host-only `router-keys.json`, mode `0600`, gitignored).
+
+CLI intake works too: `factory ticket create --title T --project ID`.
+
+### Adding provider accounts (Router page)
+
+Open the **Router** page, fill in name / endpoint (OpenAI-compatible base
+URL) / API key / models, and submit. Keys are write-only: they are stored
+in the host-only keys file, loaded into the in-memory pool, and never
+rendered back to the browser (the page shows only "Configured/Missing").
+New accounts are appended to every role+size fallback chain; use
+**Test connection** to health-check, and enable/disable per account.
+
+### Adding a project (DevOps provisioning)
+
+Open the **Projects** page, add the mirror-clone path and base image, then
+run **DevOps profiler**: a DevOps agent inspects the repo and proposes the
+profile (image, test/lint commands) for your confirmation. Budgets come
+from the profile's size class (S/M/L). Set `FACTORY_AGENT_BIN` if the
+`factory-agent` binary is not next to `factory`.
+
+### Environment knobs
+
+| Variable | Meaning |
+|---|---|
+| `FACTORY_BIND` | listen address (default `127.0.0.1:4319`) |
+| `FACTORY_HOME` | data dir (default `.factory-data`) |
+| `FACTORY_DB` / `FACTORY_ROUTER_KEYS` | explicit db / keys-file paths |
+| `FACTORY_ACCESS_TOKEN` | required for non-loopback binds / remote UI access |
+| `FACTORY_CONTAINER_MODE` | `auto` \| `podman` \| `local` |
+| `FACTORY_AGENT_BIN` | path to the agent binary (local mode) |
+| `FACTORY_API` | base URL for `factory ticket …` / `factory mcp` |

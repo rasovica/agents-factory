@@ -1,0 +1,890 @@
+//! Accessible HTML rendering (WCAG 2.2 AA, spec §3).
+//!
+//! - Semantic landmarks/headings/labels; real <button>s only (no div-buttons,
+//!   no drag-and-drop) — 1.3.1, 2.5.7
+//! - Skip link (2.4.1); descriptive <title> (2.4.2); ordered headings (2.4.6)
+//! - Status is text+symbol, never colour alone (1.4.1)
+//! - Every input has a visible <label for> (3.3.2); groups use
+//!   <fieldset>/<legend> (1.3.1)
+//! - Targets >= 40px (well over the 24px minimum of 2.5.8)
+//! - Contrast: ink #111827 on white (~16:1), muted #374151 (~10:1),
+//!   link #0057b8 (~6:1), focus ring 3px #005fcc (1.4.3, 1.4.11, 2.4.7)
+//! - aria-live="polite" region (4.1.3) updated only on stage/budget
+//!   milestones, throttled client-side; HTMX swaps never steal focus
+//!   (focus is restored to the triggering control after settle).
+
+use factory_domain::{Agent, Priority, Project, PromptVersion, RunEvent, Size, Stage, Ticket};
+use factory_router::AccountView;
+
+pub fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+pub const CSS: &str = r##"
+:root{--ink:#111827;--muted:#374151;--link:#0057b8;--focus:#005fcc;--line:#6b7280;--bg:#f9fafb;--card:#ffffff;--accent:#1d4ed8}
+*{box-sizing:border-box}
+body{margin:0;font:1rem/1.5 system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:var(--ink);background:var(--bg)}
+.skip-link{position:absolute;left:-9999px;top:auto;width:1px;height:1px;overflow:hidden}
+.skip-link:focus{position:static;width:auto;height:auto;padding:.75rem 1rem;background:var(--ink);color:#fff;display:inline-block}
+header.site{background:var(--ink);color:#fff;padding:.75rem 1rem}
+header.site .bar{max-width:75rem;margin:0 auto;display:flex;flex-wrap:wrap;gap:1rem;align-items:center}
+header.site .brand{font-weight:700;font-size:1.125rem;color:#fff;text-decoration:none}
+nav.primary{display:flex;gap:.25rem;flex-wrap:wrap}
+nav.primary a{color:#fff;text-decoration:none;padding:.5rem .75rem;border-radius:.375rem;min-height:2.5rem;display:inline-flex;align-items:center}
+nav.primary a[aria-current="page"]{background:#fff;color:var(--ink);font-weight:600}
+main{max-width:75rem;margin:0 auto;padding:1rem}
+footer.site{max-width:75rem;margin:0 auto;padding:1rem;color:var(--muted);font-size:.875rem}
+h1{font-size:1.5rem;margin:.5rem 0 1rem}
+h2{font-size:1.25rem;margin:1.5rem 0 .75rem}
+h3{font-size:1rem;margin:.75rem 0 .25rem}
+a{color:var(--link)}
+a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+button{font:inherit;min-height:2.5rem;padding:.5rem 1rem;border:2px solid var(--ink);border-radius:.375rem;background:#fff;color:var(--ink);cursor:pointer}
+button:hover{background:var(--bg)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.danger{border-color:#991b1b;color:#991b1b}
+button:disabled{opacity:.55;cursor:not-allowed}
+input,select,textarea{font:inherit;min-height:2.5rem;padding:.5rem;border:2px solid var(--line);border-radius:.375rem;background:#fff;color:var(--ink);width:100%;max-width:32rem}
+label{display:block;font-weight:600;margin:.75rem 0 .25rem}
+fieldset{border:2px solid var(--line);border-radius:.375rem;margin:1rem 0;padding:.75rem 1rem}
+legend{font-weight:600;padding:0 .25rem}
+.radio-row label{display:inline-flex;align-items:center;gap:.35rem;font-weight:400;margin:.25rem 1rem .25rem 0;min-height:2.5rem}
+.radio-row input{width:auto;min-height:auto}
+.board{display:grid;grid-template-columns:repeat(auto-fit,minmax(16rem,1fr));gap:1rem;align-items:start}
+.column{background:#eef1f5;border:2px solid var(--line);border-radius:.5rem;padding:.75rem}
+.column>h2{margin-top:0;font-size:1.05rem}
+.card{background:var(--card);border:2px solid var(--line);border-radius:.5rem;padding:.75rem;margin:0 0 .75rem}
+.card h3{margin-top:0}
+.chip{display:inline-block;border:2px solid var(--ink);border-radius:999px;padding:.05rem .6rem;font-size:.85rem;font-weight:600;margin:.1rem .25rem .1rem 0;background:#fff}
+.chip-run{border-color:#1d4ed8;color:#1d4ed8}
+.chip-block{border-color:#991b1b;color:#991b1b}
+.chip-done{border-color:#166534;color:#166534;background:#f0fdf4}
+.meta{color:var(--muted);font-size:.9rem}
+table{border-collapse:collapse;width:100%;background:#fff}
+caption{text-align:left;font-weight:700;padding:.5rem 0}
+th,td{border:1px solid var(--line);padding:.5rem;text-align:left;vertical-align:top}
+th{background:#eef1f5}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+.actions{display:flex;flex-wrap:wrap;gap:.5rem;margin:.75rem 0}
+progress{width:100%;height:1.25rem}
+ol.history li{margin:.35rem 0}
+pre{background:#fff;border:2px solid var(--line);border-radius:.375rem;padding:.75rem;overflow:auto}
+@media (max-width:40rem){.board{grid-template-columns:1fr}main{padding:.75rem}}
+"##;
+
+pub const PAGE_JS: &str = r##"
+(function(){
+  var lastId=null;
+  document.addEventListener('focusin',function(e){ if(e.target&&e.target.id) lastId=e.target.id; });
+  document.addEventListener('htmx:afterSettle',function(){
+    if(document.activeElement===document.body&&lastId){
+      var el=document.getElementById(lastId);
+      if(el) el.focus({preventScroll:true});
+    }
+  });
+  var live=document.getElementById('live-status');
+  var lastAt=0,pending=null;
+  function announce(msg){
+    var now=Date.now();
+    if(now-lastAt<3000){ pending=msg; return; }
+    lastAt=now;
+    live.textContent='';
+    setTimeout(function(){ live.textContent=msg; },30);
+  }
+  setInterval(function(){ if(pending){ var p=pending; pending=null; announce(p); } },3000);
+  try{
+    var src=new EventSource('/events');
+    src.onmessage=function(ev){
+      try{
+        var d=JSON.parse(ev.data);
+        if(d.milestone) announce(d.message);
+        var b=document.getElementById('board');
+        if(b&&window.htmx) htmx.trigger(b,'refresh');
+      }catch(e){}
+    };
+  }catch(e){}
+})();
+"##;
+
+fn nav_link(href: &str, label: &str, current: &str) -> String {
+    let cur = if current == href { r##" aria-current="page""## } else { "" };
+    format!(r##"<a href="{href}"{cur}>{label}</a>"##)
+}
+
+pub fn page(title: &str, current: &str, body: &str) -> String {
+    format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{} · agent-factory</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/htmx.min.js" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#main">Skip to main content</a>
+<header class="site">
+  <div class="bar">
+    <a class="brand" href="/">agent-factory</a>
+    <nav class="primary" aria-label="Primary">
+      {}{}{}{}
+    </nav>
+  </div>
+</header>
+<main id="main" tabindex="-1">
+<p id="live-status" class="sr-only" role="status" aria-live="polite"></p>
+{}
+</main>
+<footer class="site"><p>agent-factory · localhost only · WCAG 2.2 AA</p></footer>
+<script>{}</script>
+</body>
+</html>"##,
+        esc(title),
+        nav_link("/", "Board", current),
+        nav_link("/agents", "Agents", current),
+        nav_link("/router", "Router", current),
+        nav_link("/projects", "Projects", current),
+        body,
+        PAGE_JS,
+    )
+}
+
+pub fn stage_info(stage: &Stage) -> (&'static str, &'static str) {
+    // (symbol, human label) — status is never colour-alone (1.4.1).
+    match stage {
+        Stage::Intake => ("○", "Intake"),
+        Stage::NeedsGrilling => ("○", "Needs grilling"),
+        Stage::DesignPending => ("○", "Design pending"),
+        Stage::DesignReview => ("◐", "Design review — needs you"),
+        Stage::Ready => ("▶", "Ready"),
+        Stage::Dev => ("●", "Dev running"),
+        Stage::Qa => ("●", "QA running"),
+        Stage::FixLoop => ("●", "Fix round running"),
+        Stage::HumanReview => ("◐", "Human review"),
+        Stage::Done => ("✓", "Done"),
+        Stage::Blocked => ("▲", "Blocked"),
+    }
+}
+
+pub fn stage_chip(stage: &Stage) -> String {
+    let (sym, label) = stage_info(stage);
+    let cls = match stage {
+        Stage::Dev | Stage::Qa | Stage::FixLoop => "chip chip-run",
+        Stage::Blocked => "chip chip-block",
+        Stage::Done => "chip chip-done",
+        _ => "chip",
+    };
+    format!(r##"<span class="{cls}"><span aria-hidden="true">{sym}</span> {label}</span>"##)
+}
+
+pub fn size_label(s: &Size) -> &'static str {
+    match s {
+        Size::S => "S",
+        Size::M => "M",
+        Size::L => "L",
+    }
+}
+
+pub fn priority_label(p: &Priority) -> &'static str {
+    match p {
+        Priority::Low => "Low",
+        Priority::Normal => "Normal",
+        Priority::High => "High",
+        Priority::Urgent => "Urgent",
+    }
+}
+
+fn board_column_name(col: &str) -> (&'static str, &'static str) {
+    match col {
+        "needs-you" => ("Needs you", "needs-you"),
+        "ready" => ("Ready", "ready"),
+        "working" => ("Agents working", "working"),
+        "blocked" => ("Blocked", "blocked"),
+        _ => ("Done", "done"),
+    }
+}
+
+pub struct CardInfo {
+    pub latest_event: String,
+    pub run_label: String,
+    pub blocked_reason: String,
+    pub paused: bool,
+}
+
+fn ticket_card(t: &Ticket, info: &CardInfo) -> String {
+    let mut extra = String::new();
+    if t.stage.is_run_stage() {
+        extra.push_str(&format!(r##"<p class="meta">{}</p>"##, esc(&info.run_label)));
+        if !info.latest_event.trim().is_empty() {
+            extra.push_str(&format!(r##"<p class="meta">Latest: {}</p>"##, esc(&info.latest_event)));
+        }
+    }
+    if t.stage == Stage::Blocked && !info.blocked_reason.trim().is_empty() {
+        extra.push_str(&format!(r##"<p class="meta">Blocker: {}</p>"##, esc(&info.blocked_reason)));
+    }
+    if info.paused {
+        extra.push_str(r##"<p class="meta"><span aria-hidden="true">⏸</span> Paused by you</p>"##);
+    }
+    format!(
+        r##"<article class="card">
+<h3><a href="/tickets/{id}">{title}</a></h3>
+<p>{chip} <span class="chip">Size {size}</span> <span class="chip">{prio}</span></p>
+{extra}
+</article>"##,
+        id = t.id,
+        title = esc(&t.title),
+        chip = stage_chip(&t.stage),
+        size = size_label(&t.size),
+        prio = priority_label(&t.priority),
+        extra = extra,
+    )
+}
+
+/// Group tickets by board column (who acts next, spec §3).
+pub fn board_columns(tickets: &[Ticket]) -> Vec<(&'static str, &'static str, Vec<&Ticket>)> {
+    let keys = ["needs-you", "ready", "working", "blocked", "done"];
+    keys.iter()
+        .map(|k| {
+            let (name, id) = board_column_name(k);
+            let items: Vec<&Ticket> = tickets
+                .iter()
+                .filter(|t| match (*k, t.stage) {
+                    ("needs-you", Stage::Intake)
+                    | ("needs-you", Stage::NeedsGrilling)
+                    | ("needs-you", Stage::DesignPending)
+                    | ("needs-you", Stage::DesignReview)
+                    | ("needs-you", Stage::HumanReview) => true,
+                    ("ready", Stage::Ready) => true,
+                    ("working", Stage::Dev) | ("working", Stage::Qa) | ("working", Stage::FixLoop) => true,
+                    ("blocked", Stage::Blocked) => true,
+                    ("done", Stage::Done) => true,
+                    _ => false,
+                })
+                .collect();
+            (name, id, items)
+        })
+        .collect()
+}
+
+pub fn board_partial(tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>) -> String {
+    let mut html = String::from(r##"<div id="board" class="board" hx-get="/partials/board" hx-trigger="refresh, every 15s">"##);
+    for (name, id, items) in board_columns(tickets) {
+        html.push_str(&format!(r##"<section class="column" aria-labelledby="col-{id}"><h2 id="col-{id}">{name}</h2>"##));
+        if items.is_empty() {
+            html.push_str(r##"<p class="meta">No tickets here.</p>"##);
+        }
+        for t in &items {
+            let empty = CardInfo { latest_event: String::new(), run_label: String::new(), blocked_reason: String::new(), paused: false };
+            let info = infos.get(&t.id).unwrap_or(&empty);
+            html.push_str(&ticket_card(t, info));
+        }
+        html.push_str("</section>");
+    }
+    html.push_str("</div>");
+    html
+}
+
+fn radio_group(name: &str, legend: &str, options: &[(&str, &str)], checked: &str) -> String {
+    let mut s = format!(r##"<fieldset><legend>{legend}</legend><div class="radio-row">"##);
+    for (value, label) in options {
+        let id = format!("{name}-{value}");
+        let chk = if *value == checked { " checked" } else { "" };
+        s.push_str(&format!(
+            r##"<label for="{id}"><input type="radio" id="{id}" name="{name}" value="{value}"{chk}> {label}</label>"##
+        ));
+    }
+    s.push_str("</div></fieldset>");
+    s
+}
+
+pub fn new_ticket_form(projects: &[Project]) -> String {
+    let mut project_options = String::new();
+    for p in projects {
+        project_options.push_str(&format!(r##"<option value="{}">{}</option>"##, esc(&p.id), esc(&p.name)));
+    }
+    if projects.is_empty() {
+        project_options.push_str(r##"<option value="">(add a project first)</option>"##);
+    }
+    format!(
+        r##"<section aria-labelledby="new-ticket-h">
+<h2 id="new-ticket-h">New ticket</h2>
+<form id="ticket-create-form" hx-post="/ui/tickets/create" hx-target="#board" hx-swap="innerHTML">
+<label for="nt-title">Title</label>
+<input id="nt-title" name="title" type="text" required autocomplete="off">
+<label for="nt-description">Description</label>
+<textarea id="nt-description" name="description" rows="3"></textarea>
+<label for="nt-project">Project</label>
+<select id="nt-project" name="project_id" required>{project_options}</select>
+{size}{prio}
+<label for="nt-criteria">Acceptance criteria (one per line)</label>
+<textarea id="nt-criteria" name="criteria" rows="3"></textarea>
+<label for="nt-constraints">Constraints</label>
+<input id="nt-constraints" name="constraints" type="text">
+<button class="primary" id="nt-submit" type="submit">Create ticket</button>
+</form>
+</section>"##,
+        project_options = project_options,
+        size = radio_group("size", "Size", &[("S", "Small (S)"), ("M", "Medium (M)"), ("L", "Large (L)")], "M"),
+        prio = radio_group("priority", "Priority", &[("Low", "Low"), ("Normal", "Normal"), ("High", "High"), ("Urgent", "Urgent")], "Normal"),
+    )
+}
+
+pub fn board_page(projects: &[Project], tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>) -> String {
+    let body = format!(
+        "<h1>Board</h1>{board}{form}",
+        board = board_partial(tickets, infos),
+        form = new_ticket_form(projects),
+    );
+    page("Board", "/", &body)
+}
+
+pub fn projects_options(projects: &[Project]) -> String {
+    projects
+        .iter()
+        .map(|p| format!(r##"<option value="{}">{}</option>"##, esc(&p.id), esc(&p.name)))
+        .collect()
+}
+
+pub struct QuestionView {
+    pub id: String,
+    pub text: String,
+    pub recommended: String,
+    pub field: String,
+}
+
+pub struct TicketPageData {
+    pub ticket: Ticket,
+    pub design_summary: String,
+    pub design_decisions: Vec<String>,
+    pub design_api_notes: String,
+    pub design_visual_mock: String,
+    pub design_version: u32,
+    pub questions: Vec<QuestionView>,
+    pub events: Vec<RunEvent>,
+    pub current_action: String,
+    pub current_agent: String,
+    pub steps_used: usize,
+    pub steps_max: usize,
+    pub tokens_used: u64,
+    pub tokens_max: u64,
+    pub elapsed_label: String,
+    pub diff_stat: String,
+    pub blocked_reason: String,
+    pub qa_criteria: Vec<(String, Option<bool>, String)>,
+    pub paused: bool,
+    pub profile_proposal: String,
+}
+
+fn criteria_section(d: &TicketPageData) -> String {
+    let t = &d.ticket;
+    let mut s = format!(r##"<section aria-labelledby="crit-h"><h2 id="crit-h">Acceptance criteria</h2>"##);
+    if t.acceptance_criteria.is_empty() {
+        s.push_str(r##"<p class="meta">No criteria yet — answer the grilling questions below.</p>"##);
+    } else {
+        s.push_str("<ol>");
+        for (i, c) in t.acceptance_criteria.iter().enumerate() {
+            let qa = d.qa_criteria.get(i);
+            let state = match qa {
+                Some((_, Some(true), ev)) => format!(r##"<span class="chip chip-done"><span aria-hidden="true">✓</span> Verified</span> <span class="meta">Evidence: {}</span>"##, esc(ev)),
+                Some((_, Some(false), ev)) => format!(r##"<span class="chip chip-block"><span aria-hidden="true">✗</span> Failed</span> <span class="meta">Evidence: {}</span>"##, esc(ev)),
+                _ => r##"<span class="chip">Not yet verified</span>"##.to_string(),
+            };
+            s.push_str(&format!("<li>{} {}</li>", esc(c), state));
+        }
+        s.push_str("</ol>");
+    }
+    s.push_str("</section>");
+    s
+}
+
+fn design_section(d: &TicketPageData) -> String {
+    if d.design_version == 0 && d.design_summary.trim().is_empty() {
+        return String::new();
+    }
+    let mut s = format!(
+        r##"<section aria-labelledby="design-h"><h2 id="design-h">Design (v{})</h2><p>{}</p>"##,
+        d.design_version,
+        esc(&d.design_summary)
+    );
+    if !d.design_decisions.is_empty() {
+        s.push_str("<h3>Decisions</h3><ul>");
+        for dec in &d.design_decisions {
+            s.push_str(&format!("<li>{}</li>", esc(dec)));
+        }
+        s.push_str("</ul>");
+    }
+    if !d.design_api_notes.trim().is_empty() {
+        s.push_str(&format!("<h3>API / data notes</h3><p>{}</p>", esc(&d.design_api_notes)));
+    }
+    if !d.design_visual_mock.trim().is_empty() {
+        s.push_str(&format!("<h3>Visual mock (text artifact)</h3><pre>{}</pre>", esc(&d.design_visual_mock)));
+    }
+    s.push_str("</section>");
+    s
+}
+
+fn grilling_section(d: &TicketPageData) -> String {
+    let t = &d.ticket;
+    if t.stage != Stage::Intake && t.stage != Stage::NeedsGrilling {
+        return String::new();
+    }
+    let mut s = format!(
+        r##"<section aria-labelledby="grill-h"><h2 id="grill-h">PM grilling — frontier questions</h2><p class="meta">Answer in order; recommended answers are pre-filled. The ticket can move on when the checklist is met (testable criteria, project, size and constraints set). You may also override-skip for a trivial ticket.</p>"##
+    );
+    for q in &d.questions {
+        s.push_str(&format!(
+            r##"<form class="grill-form" hx-post="/ui/tickets/{tid}/answer" hx-target="#ticket-main" hx-swap="outerHTML">
+<input type="hidden" name="question_id" value="{qid}">
+<label for="ans-{qid}">{qtext}</label>
+<textarea id="ans-{qid}" name="answer" rows="3">{rec}</textarea>
+<button id="btn-apply-{qid}" type="submit">Apply answer</button>
+</form>"##,
+            tid = t.id,
+            qid = esc(&q.id),
+            qtext = esc(&q.text),
+            rec = esc(&q.recommended),
+        ));
+    }
+    if t.can_handoff() {
+        s.push_str(&format!(
+            r##"<form hx-post="/ui/tickets/{tid}/grill-complete" hx-target="#ticket-main" hx-swap="outerHTML">
+<button class="primary" id="btn-grill-complete" type="submit">Grilling complete — hand off</button>
+</form>"##,
+            tid = t.id
+        ));
+    }
+    s.push_str(&format!(
+        r##"<form hx-post="/ui/tickets/{tid}/override-skip" hx-target="#ticket-main" hx-swap="outerHTML">
+<label for="skip-reason">Override-skip reason (trivial tickets only, recorded)</label>
+<input id="skip-reason" name="reason" type="text" required>
+<button id="btn-override-skip" type="submit">Override-skip grilling</button>
+</form>"##,
+        tid = t.id
+    ));
+    s.push_str("</section>");
+    s
+}
+
+fn actions_section(d: &TicketPageData) -> String {
+    let t = &d.ticket;
+    let mut buttons = String::new();
+    let btn = |id: &str, label: &str, action: &str, cls: &str, tid: &str| -> String {
+        format!(
+            r##"<form hx-post="/ui/tickets/{tid}/{action}" hx-target="#ticket-main" hx-swap="outerHTML"><button id="btn-{id}-{tid}" class="{cls}" type="submit">{label}</button></form>"##
+        )
+    };
+    match t.stage {
+        Stage::DesignPending => {
+            buttons.push_str(&btn("run-designer", "Run designer", "run-designer", "", &t.id));
+        }
+        Stage::DesignReview => {
+            buttons.push_str(&btn("approve-design", "Approve design — ticket becomes Ready", "approve-design", "primary", &t.id));
+        }
+        Stage::HumanReview => {
+            buttons.push_str(&btn("human-approve", "Approve (merge + Done)", "human-approve", "primary", &t.id));
+            buttons.push_str(&btn("human-discard", "Discard (stay Blocked)", "human-discard", "danger", &t.id));
+        }
+        Stage::Dev | Stage::Qa | Stage::FixLoop => {
+            if d.paused {
+                buttons.push_str(&btn("resume", "Resume run", "resume", "primary", &t.id));
+            } else {
+                buttons.push_str(&btn("pause", "Pause run", "pause", "", &t.id));
+            }
+            buttons.push_str(&btn("cancel", "Cancel run", "cancel", "danger", &t.id));
+        }
+        Stage::Blocked => {
+            buttons.push_str(&btn("retry", "Retry", "retry", "primary", &t.id));
+            buttons.push_str(&btn("resume-blocked", "Resume preserved work", "resume", "primary", &t.id));
+            buttons.push_str(&btn("discard", "Discard preserved work", "discard", "danger", &t.id));
+        }
+        _ => {}
+    }
+    if buttons.is_empty() {
+        return String::new();
+    }
+    format!(
+        r##"<section aria-labelledby="actions-h"><h2 id="actions-h">Your actions</h2><div class="actions">{buttons}</div></section>"##
+    )
+}
+
+fn live_section(d: &TicketPageData) -> String {
+    let t = &d.ticket;
+    if !matches!(t.stage, Stage::Dev | Stage::Qa | Stage::FixLoop) && d.current_agent.trim().is_empty() {
+        return String::new();
+    }
+    let pct = if d.steps_max > 0 {
+        ((d.steps_used as f64 / d.steps_max as f64) * 100.0).min(100.0)
+    } else {
+        0.0
+    };
+    let mut s = format!(
+        r##"<section aria-labelledby="live-h"><h2 id="live-h">Live progress</h2>
+<dl>
+<dt>Stage</dt><dd>{stage}</dd>
+<dt>Current agent</dt><dd>{agent}</dd>
+<dt>Current action</dt><dd>{action}</dd>
+<dt>Steps vs budget</dt><dd>{used} / {max}</dd>
+<dt>Tokens vs budget</dt><dd>{tok} / {tokmax}</dd>
+<dt>Elapsed</dt><dd>{elapsed}</dd>
+</dl>
+<label for="budget-bar">Step budget used ({pct:.0}%)</label>
+<progress id="budget-bar" max="{max}" value="{used}" aria-label="Step budget used: {used} of {max}"></progress>"##,
+        stage = esc(&stage_info(&t.stage).1),
+        agent = esc(&d.current_agent),
+        action = esc(&d.current_action),
+        used = d.steps_used,
+        max = d.steps_max,
+        tok = d.tokens_used,
+        tokmax = d.tokens_max,
+        elapsed = esc(&d.elapsed_label),
+        pct = pct,
+    );
+    if !d.diff_stat.trim().is_empty() {
+        s.push_str(&format!("<h3>Files changed / diff stat</h3><pre>{}</pre>", esc(&d.diff_stat)));
+    }
+    if t.stage == Stage::Blocked && !d.blocked_reason.trim().is_empty() {
+        s.push_str(&format!("<p><strong>Blocker:</strong> {}</p>", esc(&d.blocked_reason)));
+    }
+    s.push_str("</section>");
+    s
+}
+
+fn history_section(d: &TicketPageData) -> String {
+    let mut s = String::from(r##"<section aria-labelledby="hist-h"><h2 id="hist-h">Run history</h2>"##);
+    if d.events.is_empty() {
+        s.push_str(r##"<p class="meta">No run events yet. Full history is kept as plain text here.</p>"##);
+    } else {
+        s.push_str(r##"<ol class="history">"##);
+        for e in &d.events {
+            s.push_str(&format!(
+                "<li><time datetime=\"{}\">{}</time> — {}</li>",
+                e.timestamp.to_rfc3339(),
+                e.timestamp.format("%H:%M:%S"),
+                esc(&e.message)
+            ));
+        }
+        s.push_str("</ol>");
+    }
+    s.push_str("</section>");
+    s
+}
+
+pub fn ticket_main(d: &TicketPageData) -> String {
+    let t = &d.ticket;
+    format!(
+        r##"<div id="ticket-main">
+<h1>{title}</h1>
+<p>{chip} <span class="chip">Size {size}</span> <span class="chip">{prio}</span> <span class="chip">Project: {proj}</span></p>
+{live}
+<section aria-labelledby="desc-h"><h2 id="desc-h">Description</h2><p>{desc}</p>
+<p class="meta">Constraints: {cons}</p>
+<p class="meta">Non-goals: {nongoals}</p></section>
+{criteria}{design}{grilling}{actions}
+<section aria-labelledby="note-h"><h2 id="note-h">Steering</h2>
+<form hx-post="/ui/tickets/{tid}/note" hx-target="#ticket-main" hx-swap="outerHTML">
+<label for="steer-note">Note for the running agent (injected at the next step boundary)</label>
+<textarea id="steer-note" name="text" rows="2" required></textarea>
+<button id="btn-note-{tid}" type="submit">Send note</button>
+</form></section>
+{history}
+<p><a href="/">← Back to board</a></p>
+</div>"##,
+        title = esc(&t.title),
+        chip = stage_chip(&t.stage),
+        size = size_label(&t.size),
+        prio = priority_label(&t.priority),
+        proj = esc(&t.project_id),
+        live = live_section(d),
+        desc = if t.description.trim().is_empty() { "(none yet)".to_string() } else { esc(&t.description) },
+        cons = esc(&t.constraints),
+        nongoals = esc(&t.non_goals),
+        criteria = criteria_section(d),
+        design = design_section(d),
+        grilling = grilling_section(d),
+        actions = actions_section(d),
+        tid = t.id,
+        history = history_section(d),
+    )
+}
+
+pub fn ticket_page(d: &TicketPageData) -> String {
+    page(&format!("Ticket: {}", d.ticket.title), "", &ticket_main(d))
+}
+
+pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion]) -> String {
+    let mut rows = String::new();
+    for a in agents {
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.0}%</td><td>{:.0}</td><td>{}</td><td>{}</td></tr>",
+            esc(&a.name),
+            esc(a.role.as_str()),
+            esc(&a.project_id),
+            if a.active { "Active" } else { "Inactive" },
+            a.score.qa_pass_rate * 100.0,
+            a.score.tokens_per_success,
+            a.score.loop_incidents,
+            esc(&a.stack_fit.join(", ")),
+        ));
+    }
+    let mut pending = String::new();
+    for p in prompts.iter().filter(|p| !p.approved) {
+        pending.push_str(&format!(
+            r##"<li><strong>{role}</strong> proposal {id}: <pre>{content}</pre>
+<form hx-post="/ui/prompts/{id}/approve" hx-target="#prompts" hx-swap="innerHTML"><button id="btn-approve-{id}" class="primary" type="submit">Approve prompt</button></form>
+<form hx-post="/ui/prompts/{id}/rollback" hx-target="#prompts" hx-swap="innerHTML"><button id="btn-rollback-{id}" type="submit">Roll back (reject)</button></form></li>"##,
+            role = esc(p.agent_role.as_str()),
+            id = p.id,
+            content = esc(&p.content),
+        ));
+    }
+    if pending.is_empty() {
+        pending.push_str(r##"<p class="meta">No pending HR proposals.</p>"##);
+    }
+    let mut versions = String::new();
+    for p in prompts {
+        versions.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(p.agent_role.as_str()),
+            if p.approved { "Approved (active)" } else { "Pending" },
+            p.created_at.format("%Y-%m-%d %H:%M"),
+            esc(&p.content.chars().take(120).collect::<String>()),
+        ));
+    }
+    let body = format!(
+        r##"<h1>Agents</h1>
+<section aria-labelledby="roster-h"><h2 id="roster-h">Roster &amp; scorecards</h2>
+<table><caption>Per-project agent roster with HR scorecards</caption>
+<thead><tr><th scope="col">Name</th><th scope="col">Role</th><th scope="col">Project</th><th scope="col">Status</th><th scope="col">QA pass</th><th scope="col">Tokens / success</th><th scope="col">Loop incidents</th><th scope="col">Stack fit</th></tr></thead>
+<tbody>{rows}</tbody></table></section>
+<section aria-labelledby="prompts-h"><h2 id="prompts-h">HR prompt proposals</h2>
+<div id="prompts"><ul>{pending}</ul>
+<table><caption>All prompt versions</caption>
+<thead><tr><th scope="col">Role</th><th scope="col">State</th><th scope="col">Created</th><th scope="col">Content (preview)</th></tr></thead>
+<tbody>{versions}</tbody></table></div></section>"##
+    );
+    page("Agents", "/agents", &body)
+}
+
+pub fn router_main(
+    accounts: &[AccountView],
+    by_account: &[(String, u64, u64, f64)],
+    by_model: &[(String, u64, u64, f64)],
+    totals: (u64, u64, f64),
+) -> String {
+    let mut rows = String::new();
+    for a in accounts {
+        let toggle = if a.enabled {
+            format!(r##"<form hx-post="/ui/router/accounts/{}/disable" hx-target="#router-main" hx-swap="outerHTML"><button id="btn-disable-{}" type="submit">Disable</button></form>"##, a.id, a.id)
+        } else {
+            format!(r##"<form hx-post="/ui/router/accounts/{}/enable" hx-target="#router-main" hx-swap="outerHTML"><button id="btn-enable-{}" class="primary" type="submit">Enable</button></form>"##, a.id, a.id)
+        };
+        rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}{}</td></tr>",
+            esc(&a.name),
+            esc(&a.endpoint),
+            if a.key_configured { "Configured" } else { "Missing" },
+            if a.enabled { "Enabled" } else { "Disabled" },
+            esc(&a.models.join(", ")),
+            a.consecutive_errors,
+            esc(a.cooldown_until.as_deref().unwrap_or("—")),
+            toggle,
+            format!(r##"<form hx-post="/ui/router/accounts/{}/test" hx-target="#router-main" hx-swap="outerHTML"><button id="btn-test-{}" type="submit">Test connection</button></form>"##, a.id, a.id),
+        ));
+    }
+    let mut acct_rows = String::new();
+    for (id, inp, out, cost) in by_account {
+        acct_rows.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.4}</td></tr>", esc(id), inp, out, cost));
+    }
+    let mut model_rows = String::new();
+    for (m, inp, out, cost) in by_model {
+        model_rows.push_str(&format!("<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.4}</td></tr>", esc(m), inp, out, cost));
+    }
+    let body = format!(
+        r##"<div id="router-main">
+<h1>Router</h1>
+<section aria-labelledby="pool-h"><h2 id="pool-h">Account pool</h2>
+<table><caption>Upstream accounts (keys are write-only and never shown)</caption>
+<thead><tr><th scope="col">Account</th><th scope="col">Endpoint</th><th scope="col">Key</th><th scope="col">State</th><th scope="col">Models</th><th scope="col">Consecutive errors</th><th scope="col">Cooldown until</th><th scope="col">Actions</th></tr></thead>
+<tbody>{rows}</tbody></table></section>
+<section aria-labelledby="add-h"><h2 id="add-h">Add account</h2>
+<form hx-post="/ui/router/accounts" hx-target="#router-main" hx-swap="outerHTML">
+<label for="acc-name">Account name</label>
+<input id="acc-name" name="name" type="text" required autocomplete="off">
+<label for="acc-endpoint">Endpoint (OpenAI-compatible base URL)</label>
+<input id="acc-endpoint" name="endpoint" type="url" required placeholder="https://openrouter.ai/api/v1" autocomplete="off">
+<label for="acc-key">API key (write-only; stored on the host, never displayed)</label>
+<input id="acc-key" name="api_key" type="password" required autocomplete="off">
+<label for="acc-models">Models (comma-separated)</label>
+<input id="acc-models" name="models" type="text" autocomplete="off">
+<button id="btn-add-account" class="primary" type="submit">Add account</button>
+</form></section>
+<section aria-labelledby="usage-h"><h2 id="usage-h">Token spend</h2>
+<p class="meta">Totals — input: {ti} tokens · output: {to} tokens · cost: ${tc:.4}</p>
+<table><caption>Usage by account</caption><thead><tr><th scope="col">Account</th><th scope="col">Input tokens</th><th scope="col">Output tokens</th><th scope="col">Cost (USD)</th></tr></thead><tbody>{acct}</tbody></table>
+<table><caption>Usage by model</caption><thead><tr><th scope="col">Model</th><th scope="col">Input tokens</th><th scope="col">Output tokens</th><th scope="col">Cost (USD)</th></tr></thead><tbody>{model}</tbody></table>
+</section>
+</div>"##,
+        rows = rows,
+        acct = acct_rows,
+        model = model_rows,
+        ti = totals.0,
+        to = totals.1,
+        tc = totals.2,
+    );
+    body
+}
+
+pub fn router_page(
+    accounts: &[AccountView],
+    by_account: &[(String, u64, u64, f64)],
+    by_model: &[(String, u64, u64, f64)],
+    totals: (u64, u64, f64),
+) -> String {
+    page("Router", "/router", &router_main(accounts, by_account, by_model, totals))
+}
+
+pub fn projects_main(projects: &[Project]) -> String {
+    let mut cards = String::new();
+    for p in projects {
+        cards.push_str(&format!(
+            r##"<article class="card"><h3>{name}</h3>
+<p class="meta">Path: {path}</p>
+<p class="meta">Image: {image}</p>
+<p class="meta">Test: {test}</p>
+<p class="meta">Lint: {lint}</p>
+<form hx-post="/ui/projects/{id}/devops" hx-target="#projects-main" hx-swap="outerHTML"><button id="btn-devops-{id}" type="submit">Run DevOps profiler</button></form>
+</article>"##,
+            name = esc(&p.name),
+            path = esc(&p.path),
+            image = esc(&p.profile.image),
+            test = esc(&p.profile.test_command),
+            lint = esc(&p.profile.lint_command),
+            id = p.id,
+        ));
+    }
+    let body = format!(
+        r##"<div id="projects-main"><h1>Projects</h1>{cards}
+<section aria-labelledby="addp-h"><h2 id="addp-h">Add project</h2>
+<form hx-post="/ui/projects" hx-target="#projects-main" hx-swap="outerHTML">
+<label for="pj-name">Project name</label>
+<input id="pj-name" name="name" type="text" required autocomplete="off">
+<label for="pj-path">Mirror clone path (WSL-native)</label>
+<input id="pj-path" name="path" type="text" required autocomplete="off">
+<label for="pj-image">Container image</label>
+<select id="pj-image" name="image">
+<option value="localhost/agent-factory-base:v1">base</option>
+<option value="localhost/agent-factory-node:v1">node</option>
+<option value="localhost/agent-factory-python:v1">python</option>
+<option value="localhost/agent-factory-rust:v1">rust</option>
+<option value="localhost/agent-factory-go:v1">go</option>
+</select>
+<label for="pj-test">Test command</label>
+<input id="pj-test" name="test_command" type="text" autocomplete="off">
+<label for="pj-lint">Lint command</label>
+<input id="pj-lint" name="lint_command" type="text" autocomplete="off">
+<button id="btn-add-project" class="primary" type="submit">Add project</button>
+</form></section>
+</div>"##,
+        cards = cards
+    );
+    body
+}
+
+pub fn projects_page(projects: &[Project]) -> String {
+    page("Projects", "/projects", &projects_main(projects))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_domain::{Priority, Project, Profile, Size, Ticket, ModelPolicy, BudgetConfig};
+
+    fn fixture_ticket() -> Ticket {
+        let mut t = Ticket::new("t-1", "demo", "p-1", Size::S, Priority::Normal);
+        t.description = "demo ticket".into();
+        t.constraints = "none".into();
+        t.acceptance_criteria = vec!["it works".into()];
+        t
+    }
+
+    /// Keyboard/screen-reader smoke pass (acceptance §11.4 structural checks):
+    /// every page has lang, landmarks, skip link, throttled live region,
+    /// labelled controls and real buttons.
+    #[test]
+    fn pages_have_a11y_structure() {
+        let project = Project {
+            id: "p-1".into(), name: "proj".into(), path: "/tmp/proj".into(),
+            profile: Profile {
+                image: "localhost/agent-factory-base:v1".into(),
+                test_command: String::new(), lint_command: String::new(),
+                budgets: BudgetConfig::for_size(Size::S),
+                model_policy: ModelPolicy::default(),
+            },
+        };
+        let t = fixture_ticket();
+        let infos = std::collections::HashMap::new();
+        let pages = [
+            board_page(&[project.clone()], &[t.clone()], &infos),
+            ticket_page(&TicketPageData {
+                ticket: t,
+                design_summary: String::new(), design_decisions: Vec::new(),
+                design_api_notes: String::new(), design_visual_mock: String::new(),
+                design_version: 0, questions: Vec::new(), events: Vec::new(),
+                current_action: String::new(), current_agent: String::new(),
+                steps_used: 0, steps_max: 5, tokens_used: 0, tokens_max: 1000,
+                elapsed_label: String::new(), diff_stat: String::new(),
+                blocked_reason: String::new(), qa_criteria: Vec::new(),
+                paused: false, profile_proposal: String::new(),
+            }),
+            agents_page(&[], &[]),
+            router_page(&[], &[], &[], (0, 0, 0.0)),
+            projects_page(&[project]),
+        ];
+        for html in &pages {
+            assert!(html.contains("<html lang=\"en\">"), "missing lang");
+            assert!(html.contains("skip-link"), "missing skip link");
+            assert!(html.contains("<main"), "missing main landmark");
+            assert!(html.contains("aria-live=\"polite\""), "missing live region");
+            assert!(!html.contains("onclick"), "no inline click handlers");
+        }
+        let board = board_page(&[], &[], &infos);
+        assert!(board.contains("<button"), "missing real buttons");
+        assert!(board.contains("for=\"nt-title\""), "board form inputs must be labelled");
+    }
+}
+
+/// Fragment for the prompts section (HTMX swap target `#prompts`).
+pub fn prompts_fragment(prompts: &[PromptVersion]) -> String {
+    let mut pending = String::new();
+    for p in prompts.iter().filter(|p| !p.approved) {
+        pending.push_str(&format!(
+            r##"<li><strong>{role}</strong> proposal {id}: <pre>{content}</pre>
+<form hx-post="/ui/prompts/{id}/approve" hx-target="#prompts" hx-swap="innerHTML"><button id="btn-approve-{id}" class="primary" type="submit">Approve prompt</button></form>
+<form hx-post="/ui/prompts/{id}/rollback" hx-target="#prompts" hx-swap="innerHTML"><button id="btn-rollback-{id}" type="submit">Roll back (reject)</button></form></li>"##,
+            role = esc(p.agent_role.as_str()),
+            id = p.id,
+            content = esc(&p.content),
+        ));
+    }
+    if pending.is_empty() {
+        pending.push_str(r##"<p class="meta">No pending HR proposals.</p>"##);
+    }
+    let mut versions = String::new();
+    for p in prompts {
+        versions.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(p.agent_role.as_str()),
+            if p.approved { "Approved (active)" } else { "Pending" },
+            p.created_at.format("%Y-%m-%d %H:%M"),
+            esc(&p.content.chars().take(120).collect::<String>()),
+        ));
+    }
+    format!(
+        "<ul>{pending}</ul><table><caption>All prompt versions</caption><thead><tr><th scope=\"col\">Role</th><th scope=\"col\">State</th><th scope=\"col\">Created</th><th scope=\"col\">Content (preview)</th></tr></thead><tbody>{versions}</tbody></table>"
+    )
+}

@@ -1,0 +1,15 @@
+[package]
+name = "factory-cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "factory"
+path = "src/main.rs"
+
+[dependencies]
+factory-orchestrator = { path = "../factory-orchestrator" }
+factory-domain = { path = "../factory-domain" }
+tokio.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true

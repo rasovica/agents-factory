@@ -6,6 +6,8 @@
 *.db
 *.db-shm
 *.db-wal
+.factory-data/
+router-keys.json
 
 # Host config & secrets — never commit (keys live here only)
 factory.toml

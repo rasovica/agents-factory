@@ -1,0 +1,443 @@
+//! redb persistence (spec §2): tickets, designs, projects, agents,
+//! runs/events, prompt versions, account metadata, usage ledger.
+//!
+//! Values are stored as JSON bytes. Run tokens are stored hashed only,
+//! with a token-hash -> run-id index for fast capability checks.
+
+use std::path::Path;
+
+use chrono::{DateTime, Utc};
+use redb::{Database, ReadableTable, TableDefinition};
+
+use factory_domain::{
+    Account, Agent, Design, Project, PromptVersion, Run, RunEvent, Ticket, UsageRecord,
+};
+
+const TICKETS: TableDefinition<&str, &[u8]> = TableDefinition::new("tickets");
+const DESIGNS: TableDefinition<&str, &[u8]> = TableDefinition::new("designs");
+const PROJECTS: TableDefinition<&str, &[u8]> = TableDefinition::new("projects");
+const AGENTS: TableDefinition<&str, &[u8]> = TableDefinition::new("agents");
+const RUNS: TableDefinition<&str, &[u8]> = TableDefinition::new("runs");
+const EVENTS: TableDefinition<&str, &[u8]> = TableDefinition::new("run_events");
+const PROMPTS: TableDefinition<&str, &[u8]> = TableDefinition::new("prompt_versions");
+const ACCOUNTS: TableDefinition<&str, &[u8]> = TableDefinition::new("accounts");
+const USAGE: TableDefinition<&str, &[u8]> = TableDefinition::new("usage");
+const TOKEN_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("token_index");
+const HANDOFFS: TableDefinition<&str, &[u8]> = TableDefinition::new("handoffs");
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("redb: {0}")]
+    Redb(String),
+    #[error("serde: {0}")]
+    Serde(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+}
+
+type Result<T> = std::result::Result<T, StoreError>;
+
+fn enc<T: serde::Serialize>(v: &T) -> Result<Vec<u8>> {
+    serde_json::to_vec(v).map_err(|e| StoreError::Serde(e.to_string()))
+}
+
+fn dec<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    serde_json::from_slice(bytes).map_err(|e| StoreError::Serde(e.to_string()))
+}
+
+pub struct Store {
+    db: Database,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Store> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let db = Database::create(path).map_err(|e| StoreError::Redb(e.to_string()))?;
+        // Create all tables up-front so reads never fail on missing tables.
+        let write = db.begin_write().map_err(|e| StoreError::Redb(e.to_string()))?;
+        {
+            let _ = write.open_table(TICKETS).map_err(|e| StoreError::Redb(e.to_string()))?;
+            let _ = write.open_table(DESIGNS).map_err(|e| StoreError::Redb(e.to_string()))?;
+            let _ = write.open_table(PROJECTS).map_err(|e| StoreError::Redb(e.to_string()))?;
+            let _ = write.open_table(AGENTS).map_err(|e| StoreError::Redb(e.to_string()))?;
+            let _ = write.open_table(RUNS).map_err(|e| StoreError::Redb(e.to_string()))?;
+            let _ = write.open_table(EVENTS).map_err(|e| StoreError::Redb(e.to_string()))?;
+            let _ = write.open_table(PROMPTS).map_err(|e| StoreError::Redb(e.to_string()))?;
+            let _ = write.open_table(ACCOUNTS).map_err(|e| StoreError::Redb(e.to_string()))?;
+            let _ = write.open_table(USAGE).map_err(|e| StoreError::Redb(e.to_string()))?;
+            let _ = write.open_table(TOKEN_INDEX).map_err(|e| StoreError::Redb(e.to_string()))?;
+            let _ = write.open_table(HANDOFFS).map_err(|e| StoreError::Redb(e.to_string()))?;
+        }
+        write.commit().map_err(|e| StoreError::Redb(e.to_string()))?;
+        Ok(Store { db })
+    }
+
+    fn put(&self, table: TableDefinition<&str, &[u8]>, key: &str, value: &[u8]) -> Result<()> {
+        let write = self.db.begin_write().map_err(|e| StoreError::Redb(e.to_string()))?;
+        {
+            let mut t = write.open_table(table).map_err(|e| StoreError::Redb(e.to_string()))?;
+            t.insert(key, value).map_err(|e| StoreError::Redb(e.to_string()))?;
+        }
+        write.commit().map_err(|e| StoreError::Redb(e.to_string()))?;
+        Ok(())
+    }
+
+    fn get(&self, table: TableDefinition<&str, &[u8]>, key: &str) -> Result<Option<Vec<u8>>> {
+        let read = self.db.begin_read().map_err(|e| StoreError::Redb(e.to_string()))?;
+        let t = read.open_table(table).map_err(|e| StoreError::Redb(e.to_string()))?;
+        match t.get(key).map_err(|e| StoreError::Redb(e.to_string()))? {
+            Some(v) => Ok(Some(v.value().to_vec())),
+            None => Ok(None),
+        }
+    }
+
+    fn list(&self, table: TableDefinition<&str, &[u8]>) -> Result<Vec<(String, Vec<u8>)>> {
+        let read = self.db.begin_read().map_err(|e| StoreError::Redb(e.to_string()))?;
+        let t = read.open_table(table).map_err(|e| StoreError::Redb(e.to_string()))?;
+        let mut out = Vec::new();
+        let iter = t.iter().map_err(|e| StoreError::Redb(e.to_string()))?;
+        for item in iter {
+            let (k, v) = item.map_err(|e| StoreError::Redb(e.to_string()))?;
+            out.push((k.value().to_string(), v.value().to_vec()));
+        }
+        Ok(out)
+    }
+
+    fn delete(&self, table: TableDefinition<&str, &[u8]>, key: &str) -> Result<()> {
+        let write = self.db.begin_write().map_err(|e| StoreError::Redb(e.to_string()))?;
+        {
+            let mut t = write.open_table(table).map_err(|e| StoreError::Redb(e.to_string()))?;
+            let _ = t.remove(key).map_err(|e| StoreError::Redb(e.to_string()))?;
+        }
+        write.commit().map_err(|e| StoreError::Redb(e.to_string()))?;
+        Ok(())
+    }
+
+    // ── tickets ──
+    pub fn put_ticket(&self, t: &Ticket) -> Result<()> {
+        self.put(TICKETS, &t.id, &enc(t)?)
+    }
+    pub fn get_ticket(&self, id: &str) -> Result<Option<Ticket>> {
+        Ok(match self.get(TICKETS, id)? {
+            Some(b) => Some(dec(&b)?),
+            None => None,
+        })
+    }
+    pub fn list_tickets(&self) -> Result<Vec<Ticket>> {
+        let mut v: Vec<Ticket> = self
+            .list(TICKETS)?
+            .into_iter()
+            .map(|(_, b)| dec::<Ticket>(&b))
+            .collect::<Result<Vec<_>>>()?;
+        v.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        Ok(v)
+    }
+
+    // ── designs ──
+    pub fn put_design(&self, d: &Design) -> Result<()> {
+        self.put(DESIGNS, &format!("{}:{:06}", d.ticket_id, d.version), &enc(d)?)
+    }
+    pub fn latest_design(&self, ticket_id: &str) -> Result<Option<Design>> {
+        let prefix = format!("{ticket_id}:");
+        let mut best: Option<Design> = None;
+        for (k, b) in self.list(DESIGNS)? {
+            if k.starts_with(&prefix) {
+                let d: Design = dec(&b)?;
+                if best.as_ref().map(|x| x.version).unwrap_or(0) < d.version {
+                    best = Some(d);
+                }
+            }
+        }
+        Ok(best)
+    }
+    pub fn design_count(&self, ticket_id: &str) -> Result<usize> {
+        let prefix = format!("{ticket_id}:");
+        Ok(self.list(DESIGNS)?.iter().filter(|(k, _)| k.starts_with(&prefix)).count())
+    }
+
+    // ── projects / agents ──
+    pub fn put_project(&self, p: &Project) -> Result<()> {
+        self.put(PROJECTS, &p.id, &enc(p)?)
+    }
+    pub fn get_project(&self, id: &str) -> Result<Option<Project>> {
+        Ok(match self.get(PROJECTS, id)? {
+            Some(b) => Some(dec(&b)?),
+            None => None,
+        })
+    }
+    pub fn list_projects(&self) -> Result<Vec<Project>> {
+        let mut v: Vec<Project> = self
+            .list(PROJECTS)?
+            .into_iter()
+            .map(|(_, b)| dec::<Project>(&b))
+            .collect::<Result<Vec<_>>>()?;
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(v)
+    }
+    pub fn put_agent(&self, a: &Agent) -> Result<()> {
+        self.put(AGENTS, &a.id, &enc(a)?)
+    }
+    pub fn get_agent(&self, id: &str) -> Result<Option<Agent>> {
+        Ok(match self.get(AGENTS, id)? {
+            Some(b) => Some(dec(&b)?),
+            None => None,
+        })
+    }
+    pub fn list_agents(&self) -> Result<Vec<Agent>> {
+        let mut v: Vec<Agent> = self
+            .list(AGENTS)?
+            .into_iter()
+            .map(|(_, b)| dec::<Agent>(&b))
+            .collect::<Result<Vec<_>>>()?;
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(v)
+    }
+
+    // ── runs ──
+    pub fn put_run(&self, r: &Run) -> Result<()> {
+        let bytes = enc(r)?;
+        // single transaction-ish: write run, then token index
+        self.put(RUNS, &r.id, &bytes)?;
+        self.put(TOKEN_INDEX, &r.token_hash, r.id.as_bytes())?;
+        Ok(())
+    }
+    pub fn get_run(&self, id: &str) -> Result<Option<Run>> {
+        Ok(match self.get(RUNS, id)? {
+            Some(b) => Some(dec(&b)?),
+            None => None,
+        })
+    }
+    pub fn run_id_for_token_hash(&self, hash: &str) -> Result<Option<String>> {
+        Ok(match self.get(TOKEN_INDEX, hash)? {
+            Some(b) => Some(String::from_utf8_lossy(&b).into_owned()),
+            None => None,
+        })
+    }
+    pub fn list_runs(&self) -> Result<Vec<Run>> {
+        let mut v: Vec<Run> = self
+            .list(RUNS)?
+            .into_iter()
+            .map(|(_, b)| dec::<Run>(&b))
+            .collect::<Result<Vec<_>>>()?;
+        v.sort_by(|a, b| a.started_at.cmp(&b.started_at));
+        Ok(v)
+    }
+    pub fn runs_for_ticket(&self, ticket_id: &str) -> Result<Vec<Run>> {
+        Ok(self.list_runs()?.into_iter().filter(|r| r.ticket_id == ticket_id).collect())
+    }
+
+    // ── events ──
+    pub fn add_event(&self, e: &RunEvent) -> Result<()> {
+        self.put(EVENTS, &e.id, &enc(e)?)
+    }
+    pub fn add_event_simple(&self, run_id: &str, message: impl Into<String>) -> Result<()> {
+        self.add_event(&RunEvent {
+            id: uuid::Uuid::new_v4().to_string(),
+            run_id: run_id.to_string(),
+            kind: factory_domain::RunEventKind::StepStarted,
+            message: message.into(),
+            timestamp: Utc::now(),
+        })
+    }
+    pub fn events_for_run(&self, run_id: &str) -> Result<Vec<RunEvent>> {
+        let mut v: Vec<RunEvent> = self
+            .list(EVENTS)?
+            .into_iter()
+            .map(|(_, b)| dec::<RunEvent>(&b))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|e| e.run_id == run_id)
+            .collect();
+        v.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+        Ok(v)
+    }
+    pub fn events_for_ticket(&self, ticket_id: &str) -> Result<Vec<RunEvent>> {
+        let run_ids: std::collections::HashSet<String> =
+            self.runs_for_ticket(ticket_id)?.into_iter().map(|r| r.id).collect();
+        let mut v: Vec<RunEvent> = self
+            .list(EVENTS)?
+            .into_iter()
+            .map(|(_, b)| dec::<RunEvent>(&b))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|e| run_ids.contains(&e.run_id))
+            .collect();
+        v.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+        Ok(v)
+    }
+
+    // ── prompt versions ──
+    pub fn put_prompt(&self, p: &PromptVersion) -> Result<()> {
+        self.put(PROMPTS, &p.id, &enc(p)?)
+    }
+    pub fn get_prompt(&self, id: &str) -> Result<Option<PromptVersion>> {
+        Ok(match self.get(PROMPTS, id)? {
+            Some(b) => Some(dec(&b)?),
+            None => None,
+        })
+    }
+    pub fn list_prompts(&self) -> Result<Vec<PromptVersion>> {
+        let mut v: Vec<PromptVersion> = self
+            .list(PROMPTS)?
+            .into_iter()
+            .map(|(_, b)| dec::<PromptVersion>(&b))
+            .collect::<Result<Vec<_>>>()?;
+        v.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(v)
+    }
+    /// Latest approved prompt content for a role (HR gate, spec §6).
+    pub fn active_prompt(&self, role: &factory_domain::AgentRole) -> Result<Option<String>> {
+        let mut best: Option<PromptVersion> = None;
+        for p in self.list_prompts()? {
+            if &p.agent_role == role && p.approved {
+                let take = match (&best, &p.approved_at) {
+                    (None, _) => true,
+                    (Some(b), Some(at)) => b.approved_at.map(|bat| at >= &bat).unwrap_or(true),
+                    _ => false,
+                };
+                if take {
+                    best = Some(p);
+                }
+            }
+        }
+        Ok(best.map(|p| p.content))
+    }
+
+    // ── account metadata (never keys) ──
+    pub fn put_account(&self, a: &Account) -> Result<()> {
+        self.put(ACCOUNTS, &a.id, &enc(a)?)
+    }
+    pub fn list_accounts(&self) -> Result<Vec<Account>> {
+        let mut v: Vec<Account> = self
+            .list(ACCOUNTS)?
+            .into_iter()
+            .map(|(_, b)| dec::<Account>(&b))
+            .collect::<Result<Vec<_>>>()?;
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(v)
+    }
+
+    // ── usage ──
+    pub fn add_usage(&self, u: &UsageRecord) -> Result<()> {
+        self.put(USAGE, &uuid::Uuid::new_v4().to_string(), &enc(u)?)
+    }
+    pub fn list_usage(&self) -> Result<Vec<UsageRecord>> {
+        let mut v: Vec<UsageRecord> = self
+            .list(USAGE)?
+            .into_iter()
+            .map(|(_, b)| dec::<UsageRecord>(&b))
+            .collect::<Result<Vec<_>>>()?;
+        v.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+        Ok(v)
+    }
+
+    // ── handoffs (runId -> JSON {passed?, summary, criteria?}) ──
+    pub fn put_handoff(&self, run_id: &str, value: &serde_json::Value) -> Result<()> {
+        self.put(HANDOFFS, run_id, &enc(value)?)
+    }
+    pub fn get_handoff(&self, run_id: &str) -> Result<Option<serde_json::Value>> {
+        Ok(match self.get(HANDOFFS, run_id)? {
+            Some(b) => Some(dec(&b)?),
+            None => None,
+        })
+    }
+
+    pub fn delete_run_artifacts(&self, _run_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn touch_ticket(&self, id: &str) -> Result<Option<Ticket>> {
+        match self.get_ticket(id)? {
+            Some(mut t) => {
+                t.updated_at = Utc::now();
+                self.put_ticket(&t)?;
+                Ok(Some(t))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn ticket_created_at(&self, id: &str) -> Result<Option<DateTime<Utc>>> {
+        Ok(self.get_ticket(id)?.map(|t| t.created_at))
+    }
+
+    #[allow(dead_code)]
+    fn _unused(&self) {
+        let _ = self.delete(RUNS, "");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_domain::{Priority, Size};
+
+    fn tmp_db() -> (std::path::PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!("factory-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("test.redb");
+        let store = Store::open(&path).unwrap();
+        (path, store)
+    }
+
+    #[test]
+    fn ticket_round_trip() {
+        let (path, store) = tmp_db();
+        let mut t = Ticket::new("t-1", "fix bug", "p1", Size::M, Priority::High);
+        t.acceptance_criteria = vec!["a".into(), "b".into()];
+        store.put_ticket(&t).unwrap();
+        let got = store.get_ticket("t-1").unwrap().unwrap();
+        assert_eq!(got, t);
+        assert_eq!(store.list_tickets().unwrap().len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn token_index_round_trip() {
+        let (path, store) = tmp_db();
+        let run = Run {
+            id: "r1".into(),
+            ticket_id: "t1".into(),
+            role: factory_domain::AgentRole::Dev,
+            agent_id: "a1".into(),
+            token_hash: "hash123".into(),
+            status: factory_domain::RunStatus::Running,
+            steps: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost: 0.0,
+            started_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.put_run(&run).unwrap();
+        assert_eq!(store.run_id_for_token_hash("hash123").unwrap(), Some("r1".into()));
+        assert_eq!(store.get_run("r1").unwrap().unwrap().ticket_id, "t1");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn design_versions_and_events() {
+        let (path, store) = tmp_db();
+        for v in [1u32, 2] {
+            store
+                .put_design(&Design {
+                    version: v,
+                    ticket_id: "t1".into(),
+                    kind: factory_domain::DesignKind::Full,
+                    summary: format!("v{v}"),
+                    decisions: vec![],
+                    api_notes: String::new(),
+                    visual_mock: None,
+                    created_at: Utc::now(),
+                })
+                .unwrap();
+        }
+        assert_eq!(store.latest_design("t1").unwrap().unwrap().version, 2);
+        store
+            .add_event_simple("r1", "hello")
+            .unwrap();
+        assert_eq!(store.events_for_run("r1").unwrap().len(), 1);
+        let _ = std::fs::remove_file(&path);
+    }
+}
