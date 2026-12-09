@@ -1934,10 +1934,12 @@ async fn ui_create_ticket(
             Ok((out, Html(body)))
         }
         Err(e) => {
-            let tickets = state.store.list_tickets().map_err(store_err)?;
-            let infos = card_infos(&state, &tickets).await;
+            // The form lives in the New-ticket dialog: return just the
+            // banner (swapped into #nt-msg inside the dialog). Success
+            // HX-Redirects to the ticket page, so no board fragment is
+            // needed here.
             let banner = format!("<p role=\"alert\" class=\"error\">{}</p>", templates::esc(&format!("{:?}", e.1)));
-            Ok((HeaderMap::new(), Html(format!("{banner}{}", templates::board_partial(&tickets, &infos)))))
+            Ok((HeaderMap::new(), Html(banner)))
         }
     }
 }

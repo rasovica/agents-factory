@@ -27,7 +27,7 @@ pub fn esc(s: &str) -> String {
 pub const CSS: &str = r##"
 :root{--ink:#111827;--muted:#374151;--link:#0057b8;--focus:#005fcc;--line:#6b7280;--bg:#f9fafb;--card:#ffffff;--accent:#1d4ed8}
 *{box-sizing:border-box}
-body{margin:0;font:1rem/1.5 system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:var(--ink);background:var(--bg)}
+body{margin:0;font:1rem/1.5 system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:var(--ink);background:var(--bg);display:flex;flex-direction:column;min-height:100vh}
 .skip-link{position:absolute;left:-9999px;top:auto;width:1px;height:1px;overflow:hidden}
 .skip-link:focus{position:static;width:auto;height:auto;padding:.75rem 1rem;background:var(--ink);color:#fff;display:inline-block}
 header.site{background:var(--ink);color:#fff;padding:.75rem 1rem}
@@ -36,7 +36,7 @@ header.site .brand{font-weight:700;font-size:1.125rem;color:#fff;text-decoration
 nav.primary{display:flex;gap:.25rem;flex-wrap:wrap}
 nav.primary a{color:#fff;text-decoration:none;padding:.5rem .75rem;border-radius:.375rem;min-height:2.5rem;display:inline-flex;align-items:center}
 nav.primary a[aria-current="page"]{background:#fff;color:var(--ink);font-weight:600}
-main{max-width:88rem;margin:0 auto;padding:1rem}
+main{max-width:88rem;width:100%;margin:0 auto;padding:1rem;flex:1;display:flex;flex-direction:column;min-height:0}
 footer.site{max-width:88rem;margin:0 auto;padding:1rem;color:var(--muted);font-size:.875rem}
 h1{font-size:1.5rem;margin:.5rem 0 1rem}
 h2{font-size:1.25rem;margin:1.5rem 0 .75rem}
@@ -54,13 +54,18 @@ fieldset{border:2px solid var(--line);border-radius:.375rem;margin:1rem 0;paddin
 legend{font-weight:600;padding:0 .25rem}
 .radio-row label{display:inline-flex;align-items:center;gap:.35rem;font-weight:400;margin:.25rem 1rem .25rem 0;min-height:2.5rem}
 .radio-row input{width:auto;min-height:auto}
-.board{display:grid;grid-template-columns:repeat(5,minmax(13rem,1fr));gap:.75rem;align-items:start;overflow-x:auto;padding-bottom:.5rem}
-.setup{border:2px solid var(--accent);background:#eff6ff;border-radius:.5rem;padding:.75rem 1rem;margin:0 0 1rem}
+.board{display:grid;grid-template-columns:repeat(5,minmax(13rem,1fr));gap:.75rem;align-items:stretch;overflow-x:auto;flex:1;min-height:0;padding-bottom:.25rem}
+.setup{border:2px solid var(--accent);background:#eff6ff;border-radius:.5rem;padding:.75rem 1rem;margin:0}
 .setup ol{margin:.25rem 0}
 .setup li{margin:.3rem 0}
-.column{background:#eef1f5;border:2px solid var(--line);border-radius:.5rem;padding:.75rem}
-.column>h2{margin-top:0;font-size:1.05rem}
-.card{background:var(--card);border:2px solid var(--line);border-radius:.5rem;padding:.75rem;margin:0 0 .75rem}
+.board-wrap{display:flex;flex-direction:column;gap:1rem;flex:1;min-height:0}
+.board-toolbar{display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap}
+.board-toolbar h1{margin:0}
+.column{background:#eef1f5;border:2px solid var(--line);border-radius:.5rem;padding:0;display:flex;flex-direction:column;overflow-y:auto;min-height:0}
+.column>h2{position:sticky;top:0;z-index:1;margin:0;font-size:1.05rem;background:#eef1f5;padding:.75rem .75rem .5rem;border-bottom:2px solid var(--line)}
+.column>*:not(h2){margin:.75rem .75rem 0}
+.column>*:last-child{margin-bottom:.75rem}
+.card{background:var(--card);border:2px solid var(--line);border-radius:.5rem;padding:.75rem;margin:0 0 .75rem;box-shadow:0 1px 2px rgba(17,24,39,.08)}
 .card h3{margin-top:0}
 .chip{display:inline-block;border:2px solid var(--ink);border-radius:999px;padding:.05rem .6rem;font-size:.85rem;font-weight:600;margin:.1rem .25rem .1rem 0;background:#fff}
 .chip-run{border-color:#1d4ed8;color:#1d4ed8}
@@ -76,6 +81,9 @@ th{background:#eef1f5}
 progress{width:100%;height:1.25rem}
 ol.history li{margin:.35rem 0}
 pre{background:#fff;border:2px solid var(--line);border-radius:.375rem;padding:.75rem;overflow:auto}
+dialog{border:2px solid var(--line);border-radius:.5rem;padding:1.25rem;width:min(34rem,calc(100vw - 2rem));max-height:calc(100vh - 4rem);overflow-y:auto}
+dialog::backdrop{background:rgba(17,24,39,.55)}
+dialog h2{margin-top:0}
 @media (max-width:40rem){main{padding:.75rem}}
 "##;
 
@@ -110,6 +118,16 @@ pub const PAGE_JS: &str = r##"
       }catch(e){}
     };
   }catch(e){}
+  // New-ticket dialog (Jira-style Create): toolbar button opens a modal;
+  // Esc / Cancel / backdrop-click close it (native dialog behaviour).
+  var dlg=document.getElementById('nt-dialog');
+  var openBtn=document.getElementById('btn-new-ticket');
+  if(openBtn&&dlg&&dlg.showModal){
+    openBtn.addEventListener('click',function(){ dlg.showModal(); var t=document.getElementById('nt-title'); if(t) t.focus(); });
+    var cancel=document.getElementById('nt-cancel');
+    if(cancel) cancel.addEventListener('click',function(){ dlg.close(); });
+    dlg.addEventListener('click',function(e){ if(e.target===dlg) dlg.close(); });
+  }
 })();
 "##;
 
@@ -331,10 +349,11 @@ fn radio_group(name: &str, legend: &str, options: &[(&str, &str)], checked: &str
 
 pub fn new_ticket_form(projects: &[Project]) -> String {
     if projects.is_empty() {
-        return r##"<section aria-labelledby="new-ticket-h">
-<h2 id="new-ticket-h">New ticket</h2>
+        return r##"<dialog id="nt-dialog" aria-labelledby="nt-h">
+<h2 id="nt-h">New ticket</h2>
 <p>Tickets belong to a project. <a href="/projects">Add a project first</a> — pointing the factory at a git clone also sets up its agent team (Designer, Dev, QA, DevOps, HR; the PM is built in) and loads its <code>.factory/profile.toml</code> if it has one.</p>
-</section>"##
+<div class="actions"><button type="button" id="nt-cancel">Close</button></div>
+</dialog>"##
             .to_string();
     }
     let mut project_options = String::new();
@@ -342,10 +361,11 @@ pub fn new_ticket_form(projects: &[Project]) -> String {
         project_options.push_str(&format!(r##"<option value="{}">{}</option>"##, esc(&p.id), esc(&p.name)));
     }
     format!(
-        r##"<section aria-labelledby="new-ticket-h">
-<h2 id="new-ticket-h">New ticket — the PM takes it from here</h2>
+        r##"<dialog id="nt-dialog" aria-labelledby="nt-h">
+<h2 id="nt-h">New ticket — the PM takes it from here</h2>
 <p class="meta">Give the PM a title and a rough description. Creating the ticket opens it right away: the PM then <strong>grills you</strong> with a few frontier questions (recommended answers pre-filled) to turn it into a testable ticket with acceptance criteria. When the PM's checklist is met you hand off, approve any design, and the ticket becomes Ready — agents then pick it up automatically. Pre-fill anything you already know below; everything else can stay blank for the grilling.</p>
-<form id="ticket-create-form" hx-post="/ui/tickets/create" hx-target="#board" hx-swap="innerHTML">
+<div id="nt-msg"></div>
+<form id="ticket-create-form" hx-post="/ui/tickets/create" hx-target="#nt-msg" hx-swap="innerHTML">
 <label for="nt-title">Title — what should change?</label>
 <input id="nt-title" name="title" type="text" required autocomplete="off">
 <label for="nt-project">Project</label>
@@ -357,9 +377,9 @@ pub fn new_ticket_form(projects: &[Project]) -> String {
 <textarea id="nt-criteria" name="criteria" rows="3"></textarea>
 <label for="nt-constraints">Constraints (optional)</label>
 <input id="nt-constraints" name="constraints" type="text">
-<button class="primary" id="nt-submit" type="submit">Create ticket — then answer the PM</button>
+<div class="actions"><button class="primary" id="nt-submit" type="submit">Create ticket — then answer the PM</button><button type="button" id="nt-cancel">Cancel</button></div>
 </form>
-</section>"##,
+</dialog>"##,
         project_options = project_options,
         size = radio_group("size", "Size", &[("S", "Small (S)"), ("M", "Medium (M)"), ("L", "Large (L)")], "M"),
         prio = radio_group("priority", "Priority", &[("Low", "Low"), ("Normal", "Normal"), ("High", "High"), ("Urgent", "Urgent")], "Normal"),
@@ -387,7 +407,7 @@ fn getting_started(setup: &BoardSetup) -> String {
         return String::new();
     }
     let tail = if setup.has_project {
-        r##"<p class="meta">Then create a ticket below: the PM grills you on it, you approve it (and any design), it becomes Ready, and agents take it from there.</p>"##
+        r##"<p class="meta">Then use <strong>+ New ticket</strong> above: the PM grills you on it, you approve it (and any design), it becomes Ready, and agents take it from there.</p>"##
     } else {
         ""
     };
@@ -398,7 +418,7 @@ fn getting_started(setup: &BoardSetup) -> String {
 
 pub fn board_page(projects: &[Project], tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>, setup: &BoardSetup) -> String {
     let body = format!(
-        "<h1>Board</h1>{setup}{board}{form}",
+        "<div class=\"board-wrap\"><div class=\"board-toolbar\"><h1>Board</h1><button class=\"primary\" id=\"btn-new-ticket\" type=\"button\">+ New ticket</button></div>{setup}{board}{form}</div>",
         setup = getting_started(setup),
         board = board_partial(tickets, infos),
         form = new_ticket_form(projects),
@@ -1011,6 +1031,16 @@ mod tests {
         // Intake form explains the PM flow instead of dumping a bare form.
         assert!(board.contains("PM takes it from here"), "intake must explain the PM grill flow");
         assert!(board.contains("answer the PM"), "intake submit must point at the grilling");
+        // Jira-style board chrome: toolbar Create button + dialog intake
+        // (no form dumped under the board), full-height scrolling columns.
+        assert!(board.contains("id=\"btn-new-ticket\""), "toolbar New-ticket button missing");
+        assert!(board.contains("<dialog id=\"nt-dialog\""), "intake must live in a dialog, not under the board");
+        assert!(board.contains("hx-target=\"#nt-msg\""), "intake errors must land inside the dialog");
+        assert!(CSS.contains(".board-wrap"), "board wrap layout missing");
+        assert!(CSS.contains("overflow-y:auto"), "columns must scroll internally");
+        assert!(CSS.contains("position:sticky"), "column headers must stick while scrolling");
+        assert!(CSS.contains("dialog::backdrop"), "dialog backdrop styling missing");
+        assert!(PAGE_JS.contains("showModal"), "dialog open wiring missing");
 
         // Board CSS: exactly five columns in a row — never auto-fit wrapping
         // (Done used to wrap underneath on narrower viewports).
