@@ -2,6 +2,7 @@
 //!
 //! - `factory serve` — run the orchestrator → http://127.0.0.1:<port>
 //! - `factory ticket create|list` — ticket intake over REST
+//! - `factory project create` — project onboarding over REST
 //! - `factory mcp` — MCP server (stdio, JSON-RPC) exposing the same API
 //!
 //! CLI and MCP are adapters over the same API as the HTMX UI (spec §3).
@@ -23,6 +24,8 @@ USAGE:
                         [--priority Low|Normal|High|Urgent] [--criteria \"a;b;c\"]
                         [--constraints C] [--api URL] [--token T]
   factory ticket list [--api URL] [--token T]
+  factory project create --name N --path P [--image IMG] [--test CMD] [--lint CMD]
+                         [--api URL] [--token T]
   factory mcp [--api URL] [--token T]
   factory --help
 
@@ -103,6 +106,23 @@ async fn ticket_create(args: &[String]) -> Result<(), String> {
     if let Some(v) = flag(args, "--priority") { body["priority"] = json!(v); }
     if let Some(v) = flag(args, "--constraints") { body["constraints"] = json!(v); }
     let url = format!("{}/api/tickets", api_base(args));
+    let created = request(reqwest::Method::POST, &url, access_token(args).as_deref(), Some(body)).await?;
+    println!("{}", serde_json::to_string_pretty(&created).unwrap_or_default());
+    Ok(())
+}
+
+/// Onboard a project (POST /api/projects). Any of --image/--test/--lint left
+/// out fall back to the repo's `.factory/profile.toml` (if present), then to
+/// the built-in defaults — so the factory can onboard itself with just
+/// `--name agent-factory --path <clone>` (see scripts/onboard-self.sh).
+async fn project_create(args: &[String]) -> Result<(), String> {
+    let name = flag(args, "--name").ok_or("--name is required")?;
+    let path = flag(args, "--path").ok_or("--path is required")?;
+    let mut body = json!({ "name": name, "path": path });
+    if let Some(v) = flag(args, "--image") { body["image"] = json!(v); }
+    if let Some(v) = flag(args, "--test") { body["test_command"] = json!(v); }
+    if let Some(v) = flag(args, "--lint") { body["lint_command"] = json!(v); }
+    let url = format!("{}/api/projects", api_base(args));
     let created = request(reqwest::Method::POST, &url, access_token(args).as_deref(), Some(body)).await?;
     println!("{}", serde_json::to_string_pretty(&created).unwrap_or_default());
     Ok(())
@@ -249,6 +269,10 @@ async fn main() {
             Some("create") => ticket_create(&args[2..]).await,
             Some("list") => ticket_list(&args[2..]).await,
             _ => Err(format!("unknown ticket subcommand\n\n{}", usage())),
+        },
+        Some("project") => match args.get(1).map(|s| s.as_str()) {
+            Some("create") => project_create(&args[2..]).await,
+            _ => Err(format!("unknown project subcommand\n\n{}", usage())),
         },
         Some("mcp") => mcp_serve(&args[1..]).await,
         Some("--help") | Some("-h") | Some("help") | None => {

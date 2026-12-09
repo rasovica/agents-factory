@@ -1,0 +1,33 @@
+# agent-factory's own project profile — the factory dogfooded as its
+# first example project (README, "First project: the factory itself").
+#
+# Auto-loaded when this repo is onboarded (Projects page,
+# POST /api/projects, `factory project create`, scripts/onboard-self.sh).
+# Explicit request/UI values win over this file; the file wins over the
+# built-in defaults. Edit image/commands here to change how agents work
+# on this repo — that is an ordinary human ticket, never self-edited
+# by an agent (spec §5).
+#
+# Never put secrets in this file: provider keys stay host-only in
+# router-keys.json and never enter a container or model context (§7/§8).
+
+# Rust stack variant (cargo/rustc + C toolchain/OpenSSL headers).
+# Build it once with: ./scripts/build-images.sh rust
+image = "localhost/agent-factory-rust:v1"
+
+test_command = "cargo test"
+
+# Uncomment once the workspace is clippy-clean; agents run this in QA.
+# lint_command = "cargo clippy --workspace --all-targets"
+
+[budgets]
+default_steps = 12
+default_tokens = 1000000
+default_wall_clock_secs = 1800
+max_fix_rounds = 2
+
+[model_policy]
+# Empty = the router's role/size fallback chains decide. Pin a model
+# here only to constrain this project, e.g.:
+# default_model = "some/model"
+# allowed_models = ["some/model"]

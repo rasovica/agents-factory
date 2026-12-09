@@ -1066,15 +1066,98 @@ struct CreateProjectReq {
     lint_command: Option<String>,
 }
 
-fn default_profile(image: Option<String>, test_command: Option<String>, lint_command: Option<String>) -> Profile {
-    Profile {
-        image: image.filter(|s| !s.trim().is_empty())
+// ── .factory/profile.toml (spec §5) ──
+//
+// A project repo may pin its profile in `.factory/profile.toml` (image,
+// test/lint commands, budgets, model policy). It is auto-loaded at
+// onboarding so cloning a repo + adding its path is enough — this repo
+// dogfoods it for itself (see `.factory/profile.toml` + README
+// "First project: the factory itself"). Precedence: explicit
+// request/UI values win, the file fills gaps, built-in defaults fill
+// the rest. An invalid file is a 400 at onboarding, never a silent
+// fallback to the wrong image/commands.
+
+#[derive(Debug, Default, Deserialize)]
+struct FileProfile {
+    image: Option<String>,
+    test_command: Option<String>,
+    lint_command: Option<String>,
+    budgets: Option<FileBudgets>,
+    model_policy: Option<FileModelPolicy>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FileBudgets {
+    default_steps: Option<usize>,
+    default_tokens: Option<u64>,
+    default_wall_clock_secs: Option<u64>,
+    max_fix_rounds: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct FileModelPolicy {
+    default_model: Option<String>,
+    allowed_models: Option<Vec<String>>,
+}
+
+fn load_project_file(project_path: &str) -> Result<Option<FileProfile>, ApiError> {
+    let file = std::path::Path::new(project_path).join(".factory").join("profile.toml");
+    if !file.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&file)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot read {}: {e}", file.display())))?;
+    toml::from_str(&text)
+        .map(Some)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid {}: {e}", file.display())))
+}
+
+fn non_empty(v: &Option<String>) -> Option<String> {
+    v.as_ref().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Merge request values over the `.factory/profile.toml` values over the
+/// built-in defaults (base image, empty commands, M budgets, no model pin).
+/// Budget fields of 0 mean "unset" (keep the size-tier default);
+/// `max_fix_rounds = 0` is honoured as-is.
+fn resolve_profile(req: &CreateProjectReq, file: Option<FileProfile>) -> Profile {
+    let file = file.unwrap_or_default();
+    let mut profile = Profile {
+        image: non_empty(&req.image)
+            .or_else(|| non_empty(&file.image))
             .unwrap_or_else(|| "localhost/agent-factory-base:v1".to_string()),
-        test_command: test_command.unwrap_or_default(),
-        lint_command: lint_command.unwrap_or_default(),
+        test_command: non_empty(&req.test_command)
+            .or_else(|| non_empty(&file.test_command))
+            .unwrap_or_default(),
+        lint_command: non_empty(&req.lint_command)
+            .or_else(|| non_empty(&file.lint_command))
+            .unwrap_or_default(),
         budgets: factory_domain::BudgetConfig::for_size(Size::M),
         model_policy: factory_domain::ModelPolicy::default(),
+    };
+    if let Some(b) = file.budgets {
+        if let Some(v) = b.default_steps.filter(|&v| v > 0) {
+            profile.budgets.default_steps = v;
+        }
+        if let Some(v) = b.default_tokens.filter(|&v| v > 0) {
+            profile.budgets.default_tokens = v;
+        }
+        if let Some(v) = b.default_wall_clock_secs.filter(|&v| v > 0) {
+            profile.budgets.default_wall_clock_secs = v;
+        }
+        if let Some(v) = b.max_fix_rounds {
+            profile.budgets.max_fix_rounds = v;
+        }
     }
+    if let Some(m) = file.model_policy {
+        if let Some(v) = non_empty(&m.default_model) {
+            profile.model_policy.default_model = v;
+        }
+        if let Some(v) = m.allowed_models {
+            profile.model_policy.allowed_models = v;
+        }
+    }
+    profile
 }
 
 fn create_project_internal(state: &AppState, req: &CreateProjectReq) -> Result<Project, ApiError> {
@@ -1084,11 +1167,12 @@ fn create_project_internal(state: &AppState, req: &CreateProjectReq) -> Result<P
     if req.path.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "path is required"));
     }
+    let file_profile = load_project_file(req.path.trim())?;
     let p = Project {
         id: Uuid::new_v4().to_string(),
         name: req.name.trim().to_string(),
         path: req.path.trim().to_string(),
-        profile: default_profile(req.image.clone(), req.test_command.clone(), req.lint_command.clone()),
+        profile: resolve_profile(req, file_profile),
     };
     state.store.put_project(&p).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(p)
@@ -1969,4 +2053,76 @@ async fn ui_rollback_prompt(
     require_human(&state, &headers)?;
     set_prompt_approved(&state, &id, false)?;
     prompts_fragment_html(&state).await
+}
+
+#[cfg(test)]
+mod profile_file_tests {
+    use super::*;
+
+    fn req(image: Option<&str>, test: Option<&str>, lint: Option<&str>) -> CreateProjectReq {
+        CreateProjectReq {
+            name: "t".into(),
+            path: ".".into(),
+            image: image.map(str::to_string),
+            test_command: test.map(str::to_string),
+            lint_command: lint.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn file_fills_gaps_and_request_wins() {
+        let file: FileProfile = toml::from_str(
+            r#"
+            image = "localhost/agent-factory-rust:v1"
+            test_command = "cargo test"
+            [budgets]
+            default_steps = 20
+            [model_policy]
+            default_model = "some/model"
+            "#,
+        )
+        .unwrap();
+        // Explicit image in the request wins; blank test falls back to the file.
+        let p = resolve_profile(&req(Some("localhost/agent-factory-node:v1"), Some(""), None), Some(file));
+        assert_eq!(p.image, "localhost/agent-factory-node:v1");
+        assert_eq!(p.test_command, "cargo test");
+        assert_eq!(p.budgets.default_steps, 20);
+        // Untouched budget fields keep the M-tier defaults.
+        assert_eq!(p.budgets.default_tokens, 1_000_000);
+        assert_eq!(p.model_policy.default_model, "some/model");
+    }
+
+    #[test]
+    fn defaults_without_file() {
+        let p = resolve_profile(&req(None, Some(""), None), None);
+        assert_eq!(p.image, "localhost/agent-factory-base:v1");
+        assert_eq!(p.test_command, "");
+        assert_eq!(p.budgets, factory_domain::BudgetConfig::for_size(Size::M));
+    }
+
+    #[test]
+    fn zero_budget_fields_mean_unset() {
+        let file: FileProfile = toml::from_str(
+            "[budgets]\ndefault_steps = 0\ndefault_tokens = 5\nmax_fix_rounds = 0\n",
+        )
+        .unwrap();
+        let p = resolve_profile(&req(None, None, None), Some(file));
+        assert_eq!(p.budgets.default_steps, 12); // M default kept
+        assert_eq!(p.budgets.default_tokens, 5);
+        assert_eq!(p.budgets.max_fix_rounds, 0); // honoured as-is
+    }
+
+    #[test]
+    fn missing_and_invalid_profile_file() {
+        let dir = std::env::temp_dir().join(format!("factory-profile-test-{}", Uuid::new_v4()));
+        // No .factory/profile.toml -> no file profile, no error.
+        assert!(load_project_file(dir.to_str().unwrap()).unwrap().is_none());
+        // Invalid TOML -> 400 naming the file (never a silent fallback).
+        let dot = dir.join(".factory");
+        std::fs::create_dir_all(&dot).unwrap();
+        std::fs::write(dot.join("profile.toml"), "image = [unclosed\n").unwrap();
+        let e = load_project_file(dir.to_str().unwrap()).unwrap_err();
+        assert_eq!(e.0, StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

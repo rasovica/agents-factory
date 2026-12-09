@@ -30,8 +30,8 @@ Crates:
 - `factory-router` — OpenAI-compatible proxy + multi-account pool.
 - `factory-domain` — shared, unit-tested domain logic: state machine, budgets,
   loop detection, secret redaction.
-- `factory-cli` — human CLI (`factory` binary) plus `factory mcp` MCP server,
-  both over the same REST API.
+- `factory-cli` — human CLI (`factory` binary: `serve`, `ticket …`,
+  `project create`) plus `factory mcp` MCP server, all over the same REST API.
 - `factory-tray` — Windows tray companion (Windows only): mirrors factory
   state on a tray icon and offers board-open / pause / stop-now controls.
 
@@ -90,8 +90,10 @@ Storage: **redb** single file (pure Rust, ACID). No SQLite/Postgres.
 - Images: `images/factory-base` (factory-agent, git, common tools) + stack
   variants (node/python/rust/go), built once, tagged
   `localhost/agent-factory-<stack>:v1`. Per-project profile
-  (`.factory/profile.toml` in the mirror repo) pins image, test/lint commands,
-  model policy, budgets. **DevOps agent** creates the initial profile at
+  (`.factory/profile.toml` in the mirror repo; auto-loaded at onboarding,
+  explicit request/UI values win — this repo commits its own as the worked
+  example) pins image, test/lint commands, model policy, budgets.
+  **DevOps agent** creates the initial profile at
   project onboarding (human confirms); later profile/stack changes are
   ordinary human tickets through the normal gates — agents never self-change
   profiles.
@@ -284,6 +286,57 @@ run **DevOps profiler**: a DevOps agent inspects the repo and proposes the
 profile (image, test/lint commands) for your confirmation. Budgets come
 from the profile's size class (S/M/L). Set `FACTORY_AGENT_BIN` if the
 `factory-agent` binary is not next to `factory`.
+
+If the repo carries `.factory/profile.toml`, it is loaded automatically at
+onboarding (image, test/lint commands, `[budgets]`, `[model_policy]`);
+explicit values in the form/API win over the file, and an invalid file is
+rejected with an error instead of silently using defaults. Committing
+that file is how a repo becomes factory-ready out of the box — see the
+worked example next.
+
+### First project: the factory itself (worked example)
+
+The factory's first onboarded project is **this repo**. Clone it, point
+the factory at the clone, and it works on its own code through the normal
+gates — fork it and change whatever you like the same way. Its committed
+`.factory/profile.toml` pins the rust image and `cargo test`:
+
+```sh
+# 1. Build the agent images (rust variant is the one this repo uses)
+./scripts/build-images.sh rust
+
+# 2. Build + run the factory (WSL2: run it inside WSL, from this clone)
+cargo build --workspace
+./target/debug/factory serve          # → http://127.0.0.1:4319
+
+# 3. Onboard this clone as a project (profile auto-loads from
+#    .factory/profile.toml) — or use the Projects page with name + path,
+#    or: factory project create --name agent-factory --path "$PWD"
+./scripts/onboard-self.sh --starter-ticket
+```
+
+4. Open the board, answer the PM's grill questions on the starter ticket
+   (or override-skip it for a trivial change), approve it to **Ready** —
+   then watch it flow: Dev container edits a worktree of this clone →
+   QA runs `cargo test` in a *separate* container → Done merges
+   `factory/<ticket-id>` back into this clone's `main`.
+
+Notes for self-hosting:
+
+- The project path must be the clone the *orchestrator* can see: in Podman
+  mode that is a WSL-native clone (e.g. `~/work/agents-factory`), not the
+  Windows path. Agents edit `.factory-worktrees/<ticket-id>` inside the
+  clone (gitignored) and merge back — the running `factory serve` keeps
+  its loaded binary; **rebuild + restart `factory serve` after a merge**
+  to run the new code.
+- `.factory/profile.toml` is the only committed factory file: no secrets
+  ever go in it (provider keys stay host-only in `router-keys.json`).
+  Runtime state lives in `.factory-data/` (gitignored).
+- To make the factory work on *your* project instead, copy the shape:
+  commit a `.factory/profile.toml` with your stack image (from
+  `scripts/build-images.sh`) and test command into your repo, then
+  onboard it. Changing a profile later is an ordinary human ticket —
+  agents never self-edit profiles (§5).
 
 ### Environment knobs
 
