@@ -71,13 +71,26 @@ pub fn next_ready(store: &Store) -> Option<Ticket> {
 }
 
 pub fn effective_budget(state: &AppState, ticket: &Ticket) -> factory_domain::BudgetConfig {
-    let mut budget = factory_domain::BudgetConfig::for_size(ticket.size.clone());
+    // Size tiers are the per-ticket budget (§8); a project's profile
+    // budget acts as a floor, never a ceiling — otherwise pinning a
+    // profile (e.g. the self-host profile copied from the M tier)
+    // silently makes every ticket run with M budgets and re-triaging
+    // a ticket to L would change nothing.
+    let tier = factory_domain::BudgetConfig::for_size(ticket.size.clone());
     if let Ok(Some(project)) = state.store.get_project(&ticket.project_id) {
-        if project.profile.budgets.default_steps > 0 {
-            budget = project.profile.budgets.clone();
+        let p = &project.profile.budgets;
+        if p.default_steps > 0 {
+            return factory_domain::BudgetConfig {
+                default_steps: p.default_steps.max(tier.default_steps),
+                default_tokens: p.default_tokens.max(tier.default_tokens),
+                default_wall_clock_secs: p
+                    .default_wall_clock_secs
+                    .max(tier.default_wall_clock_secs),
+                max_fix_rounds: p.max_fix_rounds.max(tier.max_fix_rounds),
+            };
         }
     }
-    budget
+    tier
 }
 
 fn stack_of(state: &AppState, ticket: &Ticket) -> String {
@@ -827,4 +840,62 @@ pub async fn run_devops_once(state: AppState, ticket_id: String) {
 #[allow(dead_code)]
 fn _priority_rank(p: &Priority) -> u8 {
     p.value()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_domain::{BudgetConfig, Profile, Project};
+
+    fn test_state(dir: &std::path::Path) -> AppState {
+        let config = crate::state::Config {
+            bind: "127.0.0.1:4319".parse().unwrap(),
+            db_path: dir.join("factory.redb"),
+            keys_path: dir.join("router-keys.json"),
+            container_mode: crate::podman::ContainerMode::Local,
+            agent_bin: std::path::PathBuf::new(),
+            access_token: None,
+            concurrency: 1,
+        };
+        crate::bootstrap(config).expect("bootstrap")
+    }
+
+    #[test]
+    fn profile_budget_is_a_floor_not_a_ceiling() {
+        let dir = std::env::temp_dir().join(format!("factory-test-budget-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = test_state(&dir);
+
+        // Project pinned to the M tier by its profile (self-host case).
+        let profile = Profile {
+            image: "localhost/agent-factory-rust:v1".into(),
+            test_command: "cargo test".into(),
+            lint_command: String::new(),
+            budgets: BudgetConfig::for_size(Size::M),
+            model_policy: factory_domain::ModelPolicy::default(),
+        };
+        state
+            .store
+            .put_project(&Project {
+                id: "p1".into(),
+                name: "proj".into(),
+                path: dir.to_string_lossy().into_owned(),
+                profile,
+            })
+            .unwrap();
+
+        // An L ticket re-triaged up must actually get the L budget.
+        let mut ticket = Ticket::new("t1", "big", "p1", Size::L, Priority::Normal);
+        let b = effective_budget(&state, &ticket);
+        assert_eq!(b.default_steps, 25, "L tier steps must win over the M profile");
+        assert_eq!(b.default_tokens, 2_500_000);
+        assert_eq!(b.max_fix_rounds, 3);
+
+        // An S ticket keeps at least the profile floor.
+        ticket.size = Size::S;
+        let b = effective_budget(&state, &ticket);
+        assert_eq!(b.default_steps, 12, "profile floor applies to smaller tiers");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
