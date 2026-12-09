@@ -1,0 +1,23 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Local state (redb) and runtime data
+*.db
+*.db-shm
+*.db-wal
+
+# Host config & secrets — never commit (keys live here only)
+factory.toml
+.env
+.env.*
+
+# Mirror clones / git worktrees of target projects
+worktrees/
+.factory-worktrees/
+mirrors/
+
+# Editor / OS noise
+.DS_Store
+.idea/
+.vscode/

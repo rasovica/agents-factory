@@ -1,0 +1,189 @@
+# agent-factory
+
+Open-source software factory: a Rust orchestrator + free-model router that runs
+LLM dev agents in ephemeral Podman containers, coordinated through an
+agent-first localhost kanban board.
+
+**Status: build spec.** This README is the complete one-shot build specification
+produced by grilling the design. The implementing LLM builds the whole system
+below in v1 — no phased deferrals except GitHub Issues import/sync, which is
+explicitly out of scope for v1.
+
+Dual-licensed under MIT OR Apache-2.0 (see `LICENSE-MIT` / `LICENSE-APACHE`).
+
+## 1. Identity & platform
+
+- Standalone public GitHub repo `agent-factory`, dual-licensed MIT OR Apache-2.0.
+- Runs on **WSL2 Linux** (primary target), **Podman rootless** only. All-Rust workspace.
+- Target projects are **WSL-native mirror clones** of the user's Windows repos
+  (e.g. `F:\NewAge\...`); merges flow back to the canonical Windows repos only
+  through the gates below.
+- Out of scope for v1: GitHub Issues import/sync. Everything else ships in v1.
+
+## 2. Workspace layout (Rust)
+
+Crates:
+
+- `factory-orchestrator` — Axum server: kanban API, HTMX UI, scheduler, Podman/git driver.
+- `factory-agent` — binary baked into containers; runs the LLM think–act loop.
+- `factory-router` — OpenAI-compatible proxy + multi-account pool.
+- `factory-domain` — shared, unit-tested domain logic: state machine, budgets,
+  loop detection, secret redaction.
+- `factory-cli` — human CLI (`factory` binary) plus `factory mcp` MCP server,
+  both over the same REST API.
+
+Storage: **redb** single file (pure Rust, ACID). No SQLite/Postgres.
+
+## 3. Kanban (API-first, agent-driven)
+
+- REST/JSON API is the single source of truth. Agents move cards via the API
+  with run-scoped tokens; CLI and MCP are adapters over the same API; HTMX is
+  the human view/input surface over it.
+- Board columns grouped by **who acts next**: `Needs you` · `Ready` ·
+  `Agents working` · `Blocked` · `Done`. Logical stages inside cards:
+  Intake/PM → (Designer) → Design review → Ready → Dev → QA (⇄ bounded fix
+  rounds) → Human review (exception) → Done; Blocked reachable from any run stage.
+- Human actions are real labelled **buttons only, no drag-and-drop**:
+  pause/resume, inject note, approve design, approve/reject gate, retry,
+  discard preserved work, cancel.
+- Views: Board (per project), Agents (roster, scorecards, pending HR prompt
+  diffs), Router (account pool health, token spend), Projects
+  (profiles/images).
+- **Accessibility: WCAG 2.2 AA.** Semantic HTML landmarks/headings/labels
+  (no div-buttons), visible focus, skip link, status never colour-alone
+  (text+icon), 4.5:1 text / 3:1 UI contrast, targets ≥24px, HTMX swaps never
+  steal focus, live run feed summarised into a throttled `aria-live="polite"`
+  status region at stage/budget milestones only (WCAG 4.1.3), full run
+  history readable as plain text.
+
+## 4. Tickets, PM, Designer
+
+- Structured ticket: title, description, target project, size (S/M/L),
+  priority, constraints/non-goals, acceptance criteria (checklist).
+- **PM agent** is a host-side orchestrator service (no container, no
+  filesystem): it grills the human in the ticket page — frontier questions
+  with recommended answers, one round at a time — updating the draft live.
+  It may hand off only when its checklist is met (criteria testable,
+  project/size/constraints set); human may override-skip for trivial tickets
+  with reason recorded. PM classifies design need **with human confirmation**:
+  UI/visual → full Designer; complex backend (new API/data) → lightweight
+  technical-spec Designer; simple backend → Designer skipped.
+- **Designer run** produces a versioned spec on the ticket (testable criteria,
+  decisions, API/data notes; visual mock artifact for UI work) → `Needs you`
+  design approval. **Ticket becomes Ready only when the human is OK with both
+  the grilled ticket and the design.**
+- Ticket intake v1: HTMX form + `factory ticket create` CLI + REST API.
+
+## 5. Runs & agents
+
+- Roles: PM (host-side), DevOps (provisioning), Designer, Dev, QA, HR
+  (reviews). Designer/Dev/QA/DevOps/HR execute as **ephemeral Podman
+  containers, one per role-run**, destroyed at run end; **QA is always a
+  separate container/agent from Dev**.
+- Orchestrator auto-pulls Ready tickets (priority, then FIFO).
+  **Concurrency = 1 in v1** (configurable later). Only the orchestrator spawns
+  containers (`podman` CLI subprocess on host; **no Podman socket ever inside
+  a container**).
+- Images: `images/factory-base` (factory-agent, git, common tools) + stack
+  variants (node/python/rust/go), built once, tagged
+  `localhost/agent-factory-<stack>:v1`. Per-project profile
+  (`.factory/profile.toml` in the mirror repo) pins image, test/lint commands,
+  model policy, budgets. **DevOps agent** creates the initial profile at
+  project onboarding (human confirms); later profile/stack changes are
+  ordinary human tickets through the normal gates — agents never self-change
+  profiles.
+- Custom Rust agent loop in-container: tools = list/read (secret-file
+  denylist enforced), write/edit, bash (test/build/lint/git in worktree), and
+  factory kanban tools (progress, comment, block, hand off). Per-role tool
+  allowlists: Designer writes ticket spec only; QA writes report only, never
+  code; Dev writes only its worktree.
+- Git: orchestrator creates worktree + branch `factory/<ticket-id>` on the
+  mirror clone; Designer/QA mount the same worktree; merge to mirror main
+  (then push to canonical Windows repo) only after QA/human gates. **Blocked
+  preserves worktree+branch+logs+diff** until the human resumes, retries, or
+  explicitly discards.
+- QA verifies **each acceptance criterion** with evidence (test output,
+  screenshots for UI) → pass/fail report. Failures loop back to Dev
+  (best-fit, may swap dev) with the QA report, bounded rounds inside the
+  ticket budget; persistent failure → Human review/Blocked.
+
+## 6. Roster, HR, instinct
+
+- Multiple named dev agents per project (complete per-project separation of
+  images, volumes, worktrees, roster, memory, budgets).
+- Deterministic best-fit assignment from scorecards (stack fit, QA pass rate,
+  tokens-per-success, loop incidents); occasional exploration on small tickets.
+- **HR** (orchestrator function + periodic review runs): scorecards update
+  after every run; factual lessons append to per-project agent memory
+  automatically; **prompt/persona rewrites are versioned diffs proposed by HR
+  and take effect only on human approval**, one-click rollback.
+
+## 7. Router — the LLM insurance unit
+
+- Router is host-side, OpenAI-compatible (`/v1/chat/completions`). Agents
+  never hold provider keys: each run gets a short-lived token scoped to
+  ticket+budget+role. Keys live only in host config (0600, gitignored),
+  managed write-only from the Router page (add/test/enable/disable, never
+  echoed to browser), effective immediately.
+- **Account pool**: multiple accounts/endpoints (several OpenRouter accounts,
+  Ollama local, **FreeLLMAPI as an optional upstream endpoint**). Per-account
+  health, 429/overload cooldown, rotation on failure.
+- Routing: role+size tiers (Designer=strength, Dev=code/tool-call-proven,
+  QA=fast judge) each with an **ordered fallback chain**; router alone absorbs
+  retries/cooldowns so agents never spin on provider errors.
+- Accounting: input/output tokens + cost per call, aggregated per run, per
+  ticket, per account, per model (visible live on cards and Router page);
+  budget stop enforced by the router/orchestrator, not the agent.
+
+## 8. Safety: steering ≠ loop prevention (separate subsystems)
+
+- **All models are untrusted** (including Chinese-origin free models and
+  frontier models alike): rootless containers, CPU/mem caps, egress limited
+  to router/kanban/package registries, no host DB/socket/key access.
+- **Secrets never enter any context**: nothing secret is mounted,
+  env-injected, or written into containers; agent refuses
+  `.env`/key/secret files; host router scans every outbound request and
+  blocks secret-pattern content. Steps truly needing secrets run as
+  human-approved host actions outside model context.
+- **Steering** (human guidance): Pause stops a run at the next step boundary;
+  human note is injected; Resume continues under the same budgets. Live
+  prompt editing is forbidden.
+- **Loop prevention** (automatic): size-tiered per-ticket caps on LLM steps,
+  tokens, wall-clock, and no-progress steps (repeated tool calls / unchanged
+  diff hash); orchestrator hard-stops the container at cap → card Blocked
+  with reason. Optional **one fresh retry with a different dev**, then stays
+  Blocked for the human.
+- Human final approval is **by exception**: auto-QA pass + low risk → Done;
+  QA fail, large/high-risk diff, or low confidence → Human review.
+
+## 9. Live progress
+
+Every card shows while running: stage, current agent + action/tool, steps &
+tokens vs budget, elapsed, files changed/diff stat, blocker reason. All
+events persisted in redb as run history; HTMX updates via SSE with polling
+fallback, announced accessibly per §3.
+
+## 10. Security defaults
+
+Bind **127.0.0.1 only** (WSL2 localhost forwards to the Windows browser);
+refuse non-loopback bind unless an access token is configured. Run tokens
+are random, hashed at rest in redb, capability-scoped per role (Designer
+cannot move Dev cards, QA cannot edit code, etc.).
+
+## 11. Acceptance criteria for the builder LLM
+
+1. `cargo test` green: state-machine transitions/guards, router tier/fallback
+   selection, secret-pattern blocking, budget/loop-cap enforcement, run-token
+   scoping, redb round-trips.
+2. E2E with a mock OpenAI-compatible provider fixture: ticket → (Designer
+   skipped) → Ready → Dev container edits worktree → QA container verifies
+   criterion → Done; loop-cap ticket → Blocked with worktree preserved;
+   secret planted in worktree → run blocked before any provider call
+   contains it.
+3. Podman smoke test (skipped cleanly if Podman absent): ephemeral agent
+   container runs a trivial allowed command, cannot read host config/socket.
+4. Keyboard-only walkthrough of every page + axe-core pass with zero
+   critical/serious issues; contrast verified.
+5. `README` documents: WSL2+Podman rootless prerequisites, adding accounts
+   in the Router page, adding a project (DevOps provisioning), and the
+   one-command run (`factory serve` → http://127.0.0.1:<port>).
