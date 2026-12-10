@@ -537,7 +537,7 @@ fn getting_started(setup: &BoardSetup) -> String {
 
 pub fn board_page(tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>, setup: &BoardSetup, shell: &ShellContext) -> String {
     let body = format!(
-        "<div class=\"board-wrap\"><div class=\"board-toolbar\"><h1>Board</h1><a class=\"btn-primary\" href=\"/pm\">+ New ticket — talk to the PM</a></div>{setup}{board}</div>",
+        "<div class=\"board-wrap\"><div class=\"board-toolbar\"><h1 class=\"sr-only\">Board</h1><a class=\"btn-primary\" href=\"/pm\">+ New ticket — talk to the PM</a></div>{setup}{board}</div>",
         setup = getting_started(setup),
         board = board_partial(tickets, infos),
     );
@@ -605,7 +605,7 @@ pub fn pm_chat_main(data: &PmChatData) -> String {
         ),
     };
     format!(
-        r##"<div id="pm-main" class="pm-layout"><div class="pm-shell"><h1>PM chat</h1>{banner}{top}<div class="chat-scroll" tabindex="0" role="log" aria-label="{scroll_label}">{bubbles}</div>{bottom}</div><aside class="pm-side" aria-labelledby="pm-side-h">{side}</aside></div>"##,
+        r##"<div id="pm-main" class="pm-layout"><div class="pm-shell"><h1 class="sr-only">PM chat</h1>{banner}{top}<div class="chat-scroll" tabindex="0" role="log" aria-label="{scroll_label}">{bubbles}</div>{bottom}</div><aside class="pm-side" aria-labelledby="pm-side-h">{side}</aside></div>"##,
         side = pm_sidebar(data),
         scroll_label = scroll_label,
     )
@@ -1395,7 +1395,7 @@ pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], _projects: &[Pro
         ));
     }
     let body = format!(
-        r##"<h1>Agents</h1>
+        r##"<h1 class="sr-only">Agents</h1>
 <section aria-labelledby="team-h"><h2 id="team-h">How the team works</h2>
 <p>The <strong>PM</strong> is built into the orchestrator (host-side, no container — it grills you on every ticket). Each project gets its own roster of <strong>Designer, Dev, QA, DevOps and HR</strong> agents, run in ephemeral containers; QA always runs separately from Dev, and HR keeps the scorecards below. Adding a project creates this team automatically (or use <a href="/projects">Projects → Set up project team</a> for projects added earlier).</p></section>
 <section aria-labelledby="roster-h"><h2 id="roster-h">Roster &amp; scorecards</h2>
@@ -1540,7 +1540,7 @@ pub fn router_main(
     }
     let body = format!(
         r##"<div id="router-main">
-<h1>Router</h1>
+<h1 class="sr-only">Router</h1>
 <section aria-labelledby="pool-h"><h2 id="pool-h">Account pool</h2>
 <table><caption>Upstream accounts (keys are write-only and never shown)</caption>
 <thead><tr><th scope="col">Account</th><th scope="col">Endpoint</th><th scope="col">Key</th><th scope="col">State</th><th scope="col">Models</th><th scope="col">Consecutive errors</th><th scope="col">Cooldown until</th><th scope="col">Actions</th></tr></thead>
@@ -1679,7 +1679,7 @@ pub fn projects_main(projects: &[Project], agents: &[Agent]) -> String {
         ));
     }
     let body = format!(
-        r##"<div id="projects-main"><h1>Projects</h1>{cards}
+        r##"<div id="projects-main"><h1 class="sr-only">Projects</h1>{cards}
 <section aria-labelledby="addp-h"><h2 id="addp-h">Add project</h2>
 <p class="meta">Point the factory at a git clone it can see (WSL-native path in Podman mode). Adding a project also <strong>sets up its default team</strong> — Designer, Dev ×2, QA, DevOps and HR agents (the PM is built into the orchestrator) — and loads the repo's <code>.factory/profile.toml</code> when present: leave image/test/lint on Auto/blank to use it.</p>
 <form hx-post="/ui/projects" hx-target="#projects-main" hx-swap="outerHTML">
