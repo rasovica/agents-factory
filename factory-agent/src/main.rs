@@ -536,10 +536,21 @@ async fn execute_tool(
                 Ok(full) => match std::fs::read_to_string(&full) {
                     Ok(mut content) => {
                         if secrets::contains_secret(&content) {
-                            let reason = format!("secret pattern found in file content: {path}");
-                            let _ = client.post_run("block", json!({"reason": reason})).await;
-                            eprintln!("[agent] BLOCKED: {reason}");
-                            return ToolOutcome::Blocked(reason);
+                            if secrets::is_test_fixture_path(path) {
+                                // Committed test fixtures contain
+                                // deliberately fake key-shaped literals
+                                // (the tests prove detection works).
+                                // Redact the spans so the agent can read
+                                // the surrounding code without any value
+                                // entering model context — blocking the
+                                // whole run here is a false positive.
+                                content = secrets::redact_secrets(&content);
+                            } else {
+                                let reason = format!("secret pattern found in file content: {path}");
+                                let _ = client.post_run("block", json!({"reason": reason})).await;
+                                eprintln!("[agent] BLOCKED: {reason}");
+                                return ToolOutcome::Blocked(reason);
+                            }
                         }
                         if content.len() > 32_768 {
                             content.truncate(32_768);

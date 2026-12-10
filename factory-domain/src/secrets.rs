@@ -59,6 +59,34 @@ pub fn contains_secret(text: &str) -> bool {
     !scan_text(text).is_empty()
 }
 
+/// True when `path` is a committed test/fixture file (e.g.
+/// `factory-orchestrator/tests/e2e_mock_provider.rs`). Such files
+/// legitimately contain fake key-shaped literals — the tests exist to
+/// prove detection works — so blocking an agent run for *reading* them
+/// is a false positive that breaks legitimate design/dev work. Agents
+/// may read them with matches redacted (see [`redact_secrets`]); the
+/// values still never enter model context, and credential *files*
+/// ([`is_secret_file`]) remain refused everywhere, tests included.
+pub fn is_test_fixture_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let segments: Vec<&str> = normalized.split('/').collect();
+    if segments.iter().any(|s| *s == "tests") {
+        return true;
+    }
+    let base = segments.last().copied().unwrap_or("");
+    base.contains("_test") || base.starts_with("test_") || base.contains("mock") || base.contains("fixture")
+}
+
+/// Replace every secret-pattern match with `[redacted-secret]`, keeping
+/// the surrounding text readable (signatures, structure, comments).
+pub fn redact_secrets(text: &str) -> String {
+    let mut out = text.to_string();
+    for re in secret_regexes() {
+        out = re.replace_all(&out, "[redacted-secret]").into_owned();
+    }
+    out
+}
+
 /// Secret file denylist for the agent's read tool.
 /// Resolved against path components (not substrings) to avoid false positives.
 pub fn is_secret_file(path: &str) -> bool {
@@ -124,6 +152,31 @@ mod tests {
     fn clean_code_passes() {
         let text = "fn main() { println!(\"hello world\"); }";
         assert!(!contains_secret(text));
+    }
+
+    #[test]
+    fn test_fixture_paths_recognised() {
+        // The e2e fixture that kept blocking Designer runs.
+        assert!(is_test_fixture_path("factory-orchestrator/tests/e2e_mock_provider.rs"));
+        assert!(is_test_fixture_path("cr/tests/foo.rs"));
+        assert!(is_test_fixture_path("cr\\tests\\foo.rs"));
+        assert!(is_test_fixture_path("src/network_test.rs"));
+        assert!(is_test_fixture_path("src/mock_provider.rs"));
+        // Planted worktree secrets and normal sources are NOT fixtures.
+        assert!(!is_test_fixture_path("notes.txt"));
+        assert!(!is_test_fixture_path("src/main.rs"));
+        assert!(!is_test_fixture_path("factory-agent/src/main.rs"));
+    }
+
+    #[test]
+    fn redaction_removes_fixture_literals_but_keeps_structure() {
+        // Exact literals from factory-orchestrator/tests/e2e_mock_provider.rs.
+        let text = "b.contains sk-live-1234567890abcdef; \"api_key\": \"mock-key\"; fn main() {}";
+        let redacted = redact_secrets(text);
+        assert!(!redacted.contains("sk-live-1234567890abcdef"), "raw fake key must not survive: {redacted}");
+        assert!(!contains_secret(&redacted), "redacted text must be clean: {redacted}");
+        assert!(redacted.contains("fn main() {}"), "surrounding code stays readable: {redacted}");
+        assert!(redacted.contains("[redacted-secret]"), "match replaced by marker: {redacted}");
     }
 
     #[test]
