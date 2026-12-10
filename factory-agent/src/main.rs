@@ -536,14 +536,15 @@ async fn execute_tool(
                 Ok(full) => match std::fs::read_to_string(&full) {
                     Ok(mut content) => {
                         if secrets::contains_secret(&content) {
-                            if secrets::is_test_fixture_path(path) {
-                                // Committed test fixtures contain
-                                // deliberately fake key-shaped literals
-                                // (the tests prove detection works).
-                                // Redact the spans so the agent can read
-                                // the surrounding code without any value
-                                // entering model context — blocking the
-                                // whole run here is a false positive.
+                            // Test fixtures and source files legitimately
+                            // contain fake key-shaped literals (the tests
+                            // prove detection works; #[cfg(test)] helpers
+                            // embed them in src files). Redact the spans so
+                            // the agent can read the surrounding code without
+                            // any value entering model context — blocking the
+                            // whole run here is a false positive. Data/config
+                            // files (notes.txt, dumps, …) still hard-block.
+                            if secrets::is_test_fixture_path(path) || secrets::is_source_path(path) {
                                 content = secrets::redact_secrets(&content);
                             } else {
                                 let reason = format!("secret pattern found in file content: {path}");

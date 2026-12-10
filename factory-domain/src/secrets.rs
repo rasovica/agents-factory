@@ -77,6 +77,29 @@ pub fn is_test_fixture_path(path: &str) -> bool {
     base.contains("_test") || base.starts_with("test_") || base.contains("mock") || base.contains("fixture")
 }
 
+/// True when `path` looks like a source-code file (by extension).
+/// Source files routinely contain secret-*shaped* test literals inside
+/// `#[cfg(test)]` modules and test helpers (e.g. the router test that
+/// proves `api_key = "sk-..."` is blocked outbound) — those are fake
+/// values in committed code, and blocking a run for reading them is a
+/// false positive that keeps breaking agent runs on this very repo.
+/// Reads of source files therefore redact matches instead of blocking
+/// (see [`redact_secrets`]); data/config files (`.txt`, `.json`,
+/// `.yaml`, `.toml`, extensionless dumps, …) still hard-block, as do
+/// credential *files* everywhere ([`is_secret_file`]).
+pub fn is_source_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let base = normalized.rsplit('/').next().unwrap_or(&normalized);
+    match base.rsplit('.').next() {
+        Some(ext) if ext != base => matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "rs" | "py" | "js" | "jsx" | "ts" | "tsx" | "go" | "java" | "c" | "h"
+                | "cpp" | "hpp" | "cs" | "rb" | "md" | "sh" | "ps1" | "sql" | "html" | "css"
+        ),
+        _ => false,
+    }
+}
+
 /// Replace every secret-pattern match with `[redacted-secret]`, keeping
 /// the surrounding text readable (signatures, structure, comments).
 pub fn redact_secrets(text: &str) -> String {
@@ -169,6 +192,24 @@ mod tests {
     }
 
     #[test]
+    fn source_paths_recognised_data_paths_not() {
+        // Source files (incl. the router file whose #[cfg(test)] literal
+        // blocked a Dev run) redact instead of blocking.
+        assert!(is_source_path("factory-router/src/proxy.rs"));
+        assert!(is_source_path("factory-agent/src/main.rs"));
+        assert!(is_source_path("app.py"));
+        assert!(is_source_path("web/main.ts"));
+        assert!(is_source_path("README.md"));
+        // Data/config/dump files still hard-block on secret-shaped content.
+        assert!(!is_source_path("notes.txt"));
+        assert!(!is_source_path("config.json"));
+        assert!(!is_source_path("settings.yaml"));
+        assert!(!is_source_path("profile.toml"));
+        assert!(!is_source_path("dump"));
+        assert!(!is_source_path(".env"));
+    }
+
+    #[test]
     fn redaction_removes_fixture_literals_but_keeps_structure() {
         // Exact literals from factory-orchestrator/tests/e2e_mock_provider.rs.
         let text = "b.contains sk-live-1234567890abcdef; \"api_key\": \"mock-key\"; fn main() {}";
@@ -177,6 +218,10 @@ mod tests {
         assert!(!contains_secret(&redacted), "redacted text must be clean: {redacted}");
         assert!(redacted.contains("fn main() {}"), "surrounding code stays readable: {redacted}");
         assert!(redacted.contains("[redacted-secret]"), "match replaced by marker: {redacted}");
+        // factory-router/src/proxy.rs test literal (blocked a Dev run).
+        let proxy = redact_secrets("chat_body(\"api_key = \\\"sk-1234567890abcdefghijklmnopqrst\\\"\")");
+        assert!(!contains_secret(&proxy), "proxy.rs literal must redact clean: {proxy}");
+        assert!(proxy.contains("chat_body("), "call site stays readable: {proxy}");
     }
 
     #[test]
