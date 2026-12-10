@@ -448,7 +448,9 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/projects/{id}/profile/confirm", post(confirm_profile_ep))
         .route("/api/projects/{id}/setup-team", post(setup_team_ep))
         .route("/api/projects/{id}/pm-log", get(list_pm_log_ep))
+        .route("/api/projects/{id}", delete(delete_project_ep))
         .route("/api/agents", post(create_agent).get(list_agents_ep))
+        .route("/api/agents/{id}/rename", post(rename_agent_ep))
         // Router
         .route("/api/router/accounts", post(add_account).get(list_accounts))
         .route("/api/router/accounts/{id}/test", post(test_account))
@@ -1781,18 +1783,50 @@ fn stack_of_image(image: &str) -> &'static str {
 
 /// Default per-project roster (spec §6): two devs so best-fit assignment
 /// and the one-fresh-retry-with-a-different-dev rule have somewhere to go.
-const TEAM_SEEDS: &[(&str, AgentRole)] = &[
-    ("devops-1", AgentRole::DevOps),
-    ("designer-1", AgentRole::Designer),
-    ("dev-1", AgentRole::Dev),
-    ("dev-2", AgentRole::Dev),
-    ("qa-1", AgentRole::Qa),
-    ("hr-1", AgentRole::Hr),
+const TEAM_ROLE_QUOTA: &[(AgentRole, usize)] = &[
+    (AgentRole::DevOps, 1),
+    (AgentRole::Designer, 1),
+    (AgentRole::Dev, 2),
+    (AgentRole::Qa, 1),
+    (AgentRole::Hr, 1),
 ];
 
+/// Cute, role-flavoured name pools. The role column already says what an
+/// agent does — the name should be a *name* (and unique across every
+/// project, so `hr-1`/`hr-1` twin rosters can never happen again).
+fn name_pool(role: &AgentRole) -> &'static [&'static str] {
+    match role {
+        AgentRole::Pm => &["Sage", "Wren", "Ada", "Lyra", "Noor", "Ember", "Isla", "Nova"],
+        AgentRole::Designer => &["Pippa", "Cleo", "Faye", "Opal", "Iris", "Margot", "Zelda", "Rue"],
+        AgentRole::Dev => &["Dex", "Koda", "Ziggy", "Otto", "Felix", "Hugo", "Nico", "Rhea"],
+        AgentRole::Qa => &["Tilly", "Pepper", "Wicket", "Nix", "Greta", "Suki", "Odette", "Bram"],
+        AgentRole::DevOps => &["Cosmo", "Orin", "Vega", "Stellan", "Atlas", "Caspian", "Rex", "Ivo"],
+        AgentRole::Hr => &["Juniper", "Juno", "Hazel", "Fern", "Rowan", "Clover", "Posy", "Mabel"],
+    }
+}
+
+/// First pool name not yet taken (case-insensitive) by any existing
+/// agent, in any project. Falls back to `Name 2`, `Name 3`, … if a pool
+/// is ever exhausted, so names stay unique no matter what.
+fn cute_agent_name(role: &AgentRole, taken_lower: &std::collections::HashSet<String>) -> String {
+    let pool = name_pool(role);
+    for cand in pool {
+        if !taken_lower.contains(&cand.to_lowercase()) {
+            return cand.to_string();
+        }
+    }
+    for n in 2usize.. {
+        let cand = format!("{} {n}", pool[0]);
+        if !taken_lower.contains(&cand.to_lowercase()) {
+            return cand;
+        }
+    }
+    unreachable!()
+}
+
 /// Idempotently create any missing default-team agents for a project.
-/// Existing agents (hand-made or renamed earlier) are never duplicated or
-/// removed; returns the agents created by this call.
+/// Quota is per role (not per name), so hand-made or renamed agents are
+/// never duplicated; returns the agents created by this call.
 fn ensure_project_team(state: &AppState, project: &Project) -> Result<Vec<Agent>, ApiError> {
     let stack = stack_of_image(&project.profile.image);
     let stack_fit: Vec<String> = if stack == "base" {
@@ -1801,23 +1835,30 @@ fn ensure_project_team(state: &AppState, project: &Project) -> Result<Vec<Agent>
         vec![stack.to_string()]
     };
     let existing: Vec<Agent> = state.store.list_agents().unwrap_or_default();
+    let mut taken: std::collections::HashSet<String> =
+        existing.iter().map(|a| a.name.to_lowercase()).collect();
     let mut created = Vec::new();
-    for (name, role) in TEAM_SEEDS {
-        if existing.iter().any(|a| a.project_id == project.id && a.name == *name) {
-            continue;
+    for (role, quota) in TEAM_ROLE_QUOTA {
+        let have = existing
+            .iter()
+            .filter(|a| a.project_id == project.id && &a.role == role)
+            .count();
+        for _ in have..*quota {
+            let name = cute_agent_name(role, &taken);
+            taken.insert(name.to_lowercase());
+            let agent = Agent {
+                id: Uuid::new_v4().to_string(),
+                name,
+                role: role.clone(),
+                project_id: project.id.clone(),
+                active: true,
+                tools: Vec::new(),
+                stack_fit: stack_fit.clone(),
+                score: factory_domain::Scorecard { qa_pass_rate: 0.0, tokens_per_success: 0.0, loop_incidents: 0 },
+            };
+            state.store.put_agent(&agent).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            created.push(agent);
         }
-        let agent = Agent {
-            id: Uuid::new_v4().to_string(),
-            name: name.to_string(),
-            role: role.clone(),
-            project_id: project.id.clone(),
-            active: true,
-            tools: Vec::new(),
-            stack_fit: stack_fit.clone(),
-            score: factory_domain::Scorecard { qa_pass_rate: 0.0, tokens_per_success: 0.0, loop_incidents: 0 },
-        };
-        state.store.put_agent(&agent).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        created.push(agent);
     }
     Ok(created)
 }
@@ -1839,6 +1880,43 @@ async fn list_projects(
     require_human(&state, &headers)?;
     let projects = state.store.list_projects().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(projects))
+}
+
+/// Delete a project and everything scoped to it (tickets, agents, PM
+/// log, on-disk chat images). If the topbar cookie pointed at it, the
+/// cookie is cleared so pages fall back to the first project.
+async fn delete_project_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<(HeaderMap, Json<Value>), ApiError> {
+    require_human(&state, &headers)?;
+    state
+        .store
+        .get_project(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "project not found"))?;
+    let ticket_ids: Vec<String> = state
+        .store
+        .list_tickets()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.project_id == id)
+        .map(|t| t.id)
+        .collect();
+    state.store.delete_project(&id).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let _ = std::fs::remove_dir_all(chat_images_dir(&state).join(format!("pm-{id}")));
+    for tid in &ticket_ids {
+        let _ = std::fs::remove_dir_all(chat_images_dir(&state).join(tid));
+    }
+    let mut out = HeaderMap::new();
+    if cookie_value(&headers, PROJECT_COOKIE).as_deref() == Some(id.as_str()) {
+        out.insert(
+            axum::http::header::SET_COOKIE,
+            HeaderValue::from_static("factory_project=; Path=/; Max-Age=0; SameSite=Lax"),
+        );
+    }
+    Ok((out, Json(json!({"deleted": id}))))
 }
 
 async fn confirm_profile_ep(
@@ -1927,6 +2005,40 @@ async fn list_agents_ep(
     require_human(&state, &headers)?;
     let agents = state.store.list_agents().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(agents))
+}
+
+#[derive(Deserialize)]
+struct RenameAgentReq {
+    name: String,
+}
+
+/// Rename an agent (its role is separate — the name is just a name).
+/// Names must be non-empty and unique within their project.
+async fn rename_agent_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<RenameAgentReq>,
+) -> Result<Json<Agent>, ApiError> {
+    require_human(&state, &headers)?;
+    let name = req.name.trim().to_string();
+    if name.is_empty() || name.chars().count() > 60 {
+        return Err(err(StatusCode::BAD_REQUEST, "name must be 1–60 characters"));
+    }
+    let mut agent = state
+        .store
+        .get_agent(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "agent not found"))?;
+    let clash = state.store.list_agents().unwrap_or_default().iter().any(|a| {
+        a.id != agent.id && a.project_id == agent.project_id && a.name.eq_ignore_ascii_case(&name)
+    });
+    if clash {
+        return Err(err(StatusCode::CONFLICT, "an agent with that name already exists in this project"));
+    }
+    agent.name = name;
+    state.store.put_agent(&agent).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(agent))
 }
 
 // ─────────────────────── REST: router ───────────────────────
@@ -2493,10 +2605,15 @@ async fn agents_page_ep(
     headers: HeaderMap,
 ) -> Result<Html<String>, ApiError> {
     require_human(&state, &headers)?;
-    let agents = state.store.list_agents().map_err(store_err)?;
+    let shell = shell_context(&state, &headers);
+    // The roster follows the topbar project selection like the Board
+    // and PM chat — never every project's team stacked together.
+    let mut agents = state.store.list_agents().map_err(store_err)?;
+    if let Some(pid) = &shell.current_project_id {
+        agents.retain(|a| &a.project_id == pid);
+    }
     let prompts = state.store.list_prompts().map_err(store_err)?;
     let projects = state.store.list_projects().map_err(store_err)?;
-    let shell = shell_context(&state, &headers);
     Ok(Html(templates::agents_page(&agents, &prompts, &projects, &shell)))
 }
 
@@ -3751,10 +3868,190 @@ mod profile_file_tests {
         let agents = state.store.list_agents().unwrap();
         assert_eq!(agents.len(), 6, "default team should be seeded on onboarding");
         assert!(agents.iter().filter(|a| a.role == AgentRole::Dev).all(|a| a.stack_fit == vec!["rust".to_string()]));
-        // Backfill is idempotent: a second setup creates nothing new.
+        // Names are quirky human names (the role column says the job),
+        // unique across the roster — never dev-1/hr-1 style labels.
+        let mut names: Vec<&str> = agents.iter().map(|a| a.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["Cosmo", "Dex", "Juniper", "Koda", "Pippa", "Tilly"]);
+        // Backfill is idempotent — also after a rename (quota is per
+        // role, not per name, so a renamed agent is never re-created).
+        let mut renamed = agents.iter().find(|a| a.role == AgentRole::Dev).unwrap().clone();
+        renamed.name = "Renamed Dev".into();
+        state.store.put_agent(&renamed).unwrap();
         let created = ensure_project_team(&state, &p).unwrap();
         assert!(created.is_empty());
         assert_eq!(state.store.list_agents().unwrap().len(), 6);
+        // A second project's team gets *different* names (globally
+        // unique), so rosters never show twin-looking agents again.
+        let req2 = CreateProjectReq {
+            name: "second".into(),
+            path: dir.join("second").to_string_lossy().into_owned(),
+            image: Some("localhost/agent-factory-rust:v1".into()),
+            test_command: None,
+            lint_command: None,
+        };
+        let p2 = create_project_internal(&state, &req2).expect("second project");
+        let agents2: Vec<Agent> = state
+            .store
+            .list_agents()
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.project_id == p2.id)
+            .collect();
+        assert_eq!(agents2.len(), 6);
+        let mut names2: Vec<&str> = agents2.iter().map(|a| a.name.as_str()).collect();
+        names2.sort();
+        // "Dex" was freed by the rename above, so project two's first
+        // dev legitimately takes it; the rest differ from project one.
+        assert_eq!(names2, vec!["Cleo", "Dex", "Juno", "Orin", "Pepper", "Ziggy"]);
+        let mut all_now: Vec<String> = state.store.list_agents().unwrap().iter().map(|a| a.name.to_lowercase()).collect();
+        all_now.sort();
+        all_now.dedup();
+        assert_eq!(all_now.len(), 12, "agent names must be globally unique at all times");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Agents follow the tenant (project) model: the roster shows only
+    /// the topbar-selected project's team, agents can be renamed
+    /// (uniquely within their project), and deleting a project removes
+    /// its agents too.
+    #[tokio::test]
+    async fn agents_roster_scoped_rename_and_project_delete() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!("factory-agents-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::state::Config {
+            bind: "127.0.0.1:4319".parse().unwrap(),
+            db_path: dir.join("factory.redb"),
+            keys_path: dir.join("router-keys.json"),
+            container_mode: crate::podman::ContainerMode::Local,
+            agent_bin: std::path::PathBuf::new(),
+            access_token: None,
+            concurrency: 1,
+        };
+        let state = crate::bootstrap(config).expect("bootstrap");
+        let store = state.store.clone();
+        add_account_internal(&state, "t", "https://openrouter.ai/api/v1", "sk-test", vec![]).expect("account");
+        let app = build_app(state);
+
+        // Two projects (each auto-seeds its team of 6).
+        let mut project_ids = Vec::new();
+        for name in ["one", "two"] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/projects")
+                        .header("content-type", "application/json")
+                        .body(Body::from(format!(r#"{{"name":"{name}","path":"/tmp/{name}"}}"#)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::CREATED);
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            project_ids.push(
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        let (pa, pb) = (project_ids[0].clone(), project_ids[1].clone());
+        let all = store.list_agents().unwrap();
+        assert_eq!(all.len(), 12);
+        let mut all_names: Vec<&str> = all.iter().map(|a| a.name.as_str()).collect();
+        all_names.sort();
+        all_names.dedup();
+        assert_eq!(all_names.len(), 12, "agent names must be globally unique");
+
+        // Roster scoped to the cookie-selected project: A's team only.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/agents")
+                    .header("cookie", format!("factory_project={pa}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(html.contains("Juniper"), "project A HR must show: {html}");
+        assert!(html.contains("Dex"), "project A dev must show");
+        assert!(!html.contains("Ziggy"), "project B dev must NOT show on A's roster");
+        assert!(!html.contains("Juno"), "project B HR must NOT show on A's roster");
+
+        // Rename: clash within the project is a 409, a fresh name works.
+        let deva = all.iter().find(|a| a.project_id == pa && a.role == AgentRole::Dev).unwrap();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/agents/{}/rename", deva.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"Koda"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT, "duplicate name in project must conflict");
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/agents/{}/rename", deva.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"Renamed Dev"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["name"], "Renamed Dev");
+
+        // Delete project B (while the cookie points at it): agents go
+        // with it and the cookie is cleared.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/projects/{pb}"))
+                    .header("cookie", format!("factory_project={pb}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let cookie = res.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
+        assert!(cookie.contains("Max-Age=0"), "cookie pointing at deleted project must clear: {cookie}");
+        assert_eq!(store.list_agents().unwrap().len(), 6, "only project A's agents remain");
+        assert_eq!(store.list_projects().unwrap().len(), 1);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/projects/{pb}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

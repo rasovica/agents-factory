@@ -183,6 +183,20 @@ impl Store {
         v.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(v)
     }
+    /// Hard-delete a project and everything scoped to it: its tickets
+    /// (cascaded via `delete_ticket`), its agents, and its PM log.
+    /// The caller handles on-disk artifacts (chat images).
+    pub fn delete_project(&self, project_id: &str) -> Result<()> {
+        for t in self.list_tickets()?.into_iter().filter(|t| t.project_id == project_id) {
+            self.delete_ticket(&t.id)?;
+        }
+        for a in self.list_agents()?.into_iter().filter(|a| a.project_id == project_id) {
+            self.delete(AGENTS, &a.id)?;
+        }
+        self.delete(PM_LOG, project_id)?;
+        self.delete(PROJECTS, project_id)
+    }
+
     pub fn put_agent(&self, a: &Agent) -> Result<()> {
         self.put(AGENTS, &a.id, &enc(a)?)
     }
