@@ -120,15 +120,29 @@ body:has(.pm-shell){height:100vh;overflow:hidden}
 .chat-scroll{flex:1;min-height:0;overflow-y:auto;padding:.25rem .25rem 1rem}
 .chat-scroll>.chat{margin:.5rem auto}
 .chat.tight{max-height:55vh;overflow-y:auto;padding-right:.25rem}
-.composer{border:2px solid var(--line);border-radius:.75rem;padding:.75rem;background:#fff;max-width:48rem;width:100%;margin:0 auto}
-.composer:focus-within{outline:3px solid var(--focus);outline-offset:2px}
-.composer textarea{border:none;max-width:none;width:100%;resize:vertical;min-height:3.5rem;padding:0}
+.composer{border:1px solid #d1d5db;border-radius:1.75rem;padding:.625rem .625rem .5rem .9rem;background:#fff;max-width:48rem;width:100%;margin:0 auto;box-shadow:0 4px 24px rgba(17,24,39,.07)}
+.composer:focus-within{border-color:#9ca3af;outline:2px solid var(--focus);outline-offset:2px}
+.composer textarea{border:none;max-width:none;width:100%;resize:none;min-height:2.5rem;max-height:10rem;padding:.125rem .25rem 0 0;line-height:1.5;overflow-y:auto}
 .composer textarea:focus-visible{outline:none}
 .draft-actions{overflow-y:auto;max-height:55vh}
-.composer-row{display:flex;gap:.75rem;align-items:center;flex-wrap:wrap;margin-top:.5rem}
+.composer-row{display:flex;align-items:center;gap:.375rem;margin-top:.25rem}
+.composer-row input[type="file"]{display:none}
 .composer-row label{margin:0}
-.composer-row input[type=file]{width:auto;max-width:16rem;border:none;padding:0}
+.image-attach-btn{width:2.25rem;height:2.25rem;min-height:2.25rem;border-radius:999px;display:inline-flex;align-items:center;justify-content:center;color:#374151;cursor:pointer;flex:none;padding:0;background:transparent}
+.image-attach-btn:hover{background:#f3f4f6;color:#111827}
+.image-attach-btn:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+.send-btn{margin-left:auto;width:2.25rem;height:2.25rem;min-height:2.25rem;padding:0;border-radius:999px;border:1px solid #111827;background:#111827;color:#fff;display:inline-flex;align-items:center;justify-content:center;flex:none}
+.send-btn:hover{background:#1f2937}
+.send-btn:disabled{opacity:.3;cursor:default;background:#111827}
+.send-btn:disabled:hover{background:#111827}
+.image-preview:empty{display:none}
+.image-preview{display:flex;gap:.5rem;padding:0 .25rem .5rem 0}
+.preview-chip{position:relative;width:3.5rem;height:3.5rem;flex:none}
+.preview-chip img{width:100%;height:100%;object-fit:cover;border-radius:.5rem;border:1px solid #e5e7eb;display:block}
+.preview-remove{position:absolute;top:-.45rem;right:-.45rem;width:1.3rem;height:1.3rem;min-height:1.3rem;padding:0;border-radius:999px;border:1px solid #d1d5db;background:#fff;color:#111827;font-size:.8rem;line-height:1;display:inline-flex;align-items:center;justify-content:center;box-shadow:0 1px 3px rgba(17,24,39,.18)}
+.preview-remove:hover{background:#f3f4f6}
 .composer .meta{margin:.5rem 0 0}
+.composer-help{text-align:center;font-size:.75rem;color:var(--muted);margin:.5rem auto 0;max-width:48rem}
 @media (max-width:40rem){main{padding:.75rem}}
 "##;
 
@@ -182,8 +196,58 @@ pub const PAGE_JS: &str = r##"
     document.querySelectorAll('.chat-scroll').forEach(function(el){ el.scrollTop=el.scrollHeight; });
   }
   document.addEventListener('DOMContentLoaded',pinChats);
-  document.addEventListener('htmx:afterSwap',function(){ setTimeout(pinChats,0); });
+  document.addEventListener('htmx:afterSwap',function(){ setTimeout(pinChats,0); setTimeout(syncComposers,0); });
+  // ChatGPT-style composer behaviour (delegated, so HTMX-swapped
+  // composers work too): textarea auto-grows, the round send button
+  // enables only with text or an attachment, and a picked image shows
+  // as a small removable thumbnail above the textarea.
+  function syncComposer(form){
+    if(!form) return;
+    var ta=form.querySelector('.chat-input');
+    var inp=form.querySelector('input[type="file"]');
+    var btn=form.querySelector('.send-btn');
+    if(ta){ ta.style.height='auto'; ta.style.height=Math.min(ta.scrollHeight,160)+'px'; }
+    if(btn){
+      var hasText=!!(ta&&ta.value.trim().length>0);
+      var hasImg=!!(inp&&inp.files&&inp.files.length>0);
+      btn.disabled=!(hasText||hasImg);
+    }
+  }
+  function syncComposers(){ document.querySelectorAll('form.composer').forEach(syncComposer); }
+  document.addEventListener('input',function(e){
+    var t=e.target;
+    if(t&&t.classList&&t.classList.contains('chat-input')) syncComposer(t.closest?t.closest('form'):null);
+  });
+  document.addEventListener('change',function(e){
+    var inp=e.target;
+    if(!inp||inp.tagName!=='INPUT'||inp.type!=='file') return;
+    var form=inp.closest?inp.closest('form'):null;
+    var prev=document.getElementById(inp.id+'-preview');
+    if(prev){
+      prev.innerHTML='';
+      var f=inp.files&&inp.files[0];
+      if(f){
+        var chip=document.createElement('span'); chip.className='preview-chip';
+        var img=document.createElement('img');
+        var url=URL.createObjectURL(f);
+        img.src=url; img.alt='';
+        img.onload=function(){ URL.revokeObjectURL(url); };
+        var rm=document.createElement('button');
+        rm.type='button'; rm.className='preview-remove';
+        rm.setAttribute('aria-label','Remove attached image');
+        rm.textContent='×';
+        rm.addEventListener('click',function(){
+          inp.value=''; prev.innerHTML=''; syncComposer(form);
+        });
+        chip.appendChild(img); chip.appendChild(rm);
+        prev.appendChild(chip);
+      }
+    }
+    syncComposer(form);
+  });
+  document.addEventListener('DOMContentLoaded',syncComposers);
   pinChats();
+  syncComposers();
 })();
 "##;
 
@@ -654,6 +718,11 @@ fn pm_start_intro(data: &PmChatData) -> String {
     s
 }
 
+/// ChatGPT-style composer icons (decorative; buttons carry sr-only
+/// text + aria-labels so they stay fully accessible).
+const ICON_ATTACH: &str = r##"<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M12 5v14M5 12h14"/></svg>"##;
+const ICON_SEND: &str = r##"<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 19V5M5 12l7-7 7 7"/></svg>"##;
+
 /// The opening composer (bottom-pinned): just a chat box + optional
 /// image attach. The project is the one picked in the topbar — the
 /// server resolves it from the cookie, so nothing to choose here.
@@ -661,16 +730,21 @@ fn pm_start_composer(data: &PmChatData) -> String {
     if data.projects.is_empty() {
         return String::new();
     }
-    r##"<form class="composer" hx-post="/ui/pm-chat/message" hx-target="#pm-main" hx-swap="outerHTML" enctype="multipart/form-data">
-<label for="pm-message">Message the PM…</label>
-<textarea id="pm-message" class="chat-input" name="message" rows="3" aria-describedby="pm-start-help" placeholder="Say what should change — Enter to send, Shift+Enter for a new line"></textarea>
+    format!(
+        r##"<form class="composer" hx-post="/ui/pm-chat/message" hx-target="#pm-main" hx-swap="outerHTML" enctype="multipart/form-data">
+<div class="image-preview" id="pm-image-preview"></div>
+<label class="sr-only" for="pm-message">Message the PM…</label>
+<textarea id="pm-message" class="chat-input" name="message" rows="1" aria-describedby="pm-start-help" placeholder="Message the PM…"></textarea>
 <div class="composer-row">
-<label for="pm-image">Attach an image (optional)</label>
+<label class="image-attach-btn" for="pm-image" title="Attach an image">{attach}<span class="sr-only">Attach an image</span></label>
 <input id="pm-image" name="image" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
-<button class="primary" id="btn-pm-send" type="submit">Send</button>
+<button class="send-btn" id="btn-pm-send" type="submit" aria-label="Send">{send}<span class="sr-only">Send</span></button>
 </div>
-<p id="pm-start-help" class="meta">Project comes from the top bar. The PM derives the title/description from your message and grills you here.</p>
-</form>"##.to_string()
+</form>
+<p id="pm-start-help" class="composer-help">Project comes from the top bar. The PM derives the title/description from your message and grills you here. Enter to send, Shift+Enter for a new line.</p>"##,
+        attach = ICON_ATTACH,
+        send = ICON_SEND,
+    )
 }
 
 fn pm_draft_summary(d: &PmDraftView) -> String {
@@ -743,15 +817,18 @@ fn pm_draft_bottom(d: &PmDraftView) -> String {
     s.push_str(&format!(
         r##"<form class="composer" hx-post="/ui/pm-chat/message" hx-target="#pm-main" hx-swap="outerHTML" enctype="multipart/form-data">
 <input type="hidden" name="draft_id" value="{id}">
-<label for="pm-reply">Reply to the PM</label>
-<textarea id="pm-reply" class="chat-input" name="message" rows="3" placeholder="Answer the PM — Enter to send, Shift+Enter for a new line"></textarea>
+<div class="image-preview" id="pm-reply-image-preview"></div>
+<label class="sr-only" for="pm-reply">Reply to the PM</label>
+<textarea id="pm-reply" class="chat-input" name="message" rows="1" placeholder="Reply to the PM…"></textarea>
 <div class="composer-row">
-<label for="pm-reply-image">Attach an image (optional)</label>
+<label class="image-attach-btn" for="pm-reply-image" title="Attach an image">{attach}<span class="sr-only">Attach an image</span></label>
 <input id="pm-reply-image" name="image" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
-<button class="primary" id="btn-pm-reply" type="submit">Send</button>
+<button class="send-btn" id="btn-pm-reply" type="submit" aria-label="Send">{send}<span class="sr-only">Send</span></button>
 </div>
 </form>"##,
         id = d.id,
+        attach = ICON_ATTACH,
+        send = ICON_SEND,
     ));
     if ready {
         s.push_str(&format!(
@@ -1138,14 +1215,19 @@ fn chat_section(d: &TicketPageData) -> String {
         s.push_str("</div>");
     }
     s.push_str(&format!(
-        r##"<form hx-post="/ui/tickets/{tid}/chat" hx-target="#ticket-main" hx-swap="outerHTML" enctype="multipart/form-data">
-<label for="chat-text">Message this ticket</label>
-<textarea id="chat-text" class="chat-input" name="text" rows="2" placeholder="Steer the running agent, add an example, or ask a question… (Enter to send, Shift+Enter for a new line)"></textarea>
-<label for="chat-image">Attach an example image (optional)</label>
+        r##"<form class="composer" hx-post="/ui/tickets/{tid}/chat" hx-target="#ticket-main" hx-swap="outerHTML" enctype="multipart/form-data">
+<div class="image-preview" id="chat-image-preview"></div>
+<label class="sr-only" for="chat-text">Message this ticket</label>
+<textarea id="chat-text" class="chat-input" name="text" rows="1" placeholder="Message this ticket…"></textarea>
+<div class="composer-row">
+<label class="image-attach-btn" for="chat-image" title="Attach an image">{attach}<span class="sr-only">Attach an image</span></label>
 <input id="chat-image" name="image" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
-<div class="actions"><button class="primary" id="btn-chat-{tid}" type="submit">Send message</button></div>
+<button class="send-btn" id="btn-chat-{tid}" type="submit" aria-label="Send">{send}<span class="sr-only">Send</span></button>
+</div>
 </form>"##,
         tid = t.id,
+        attach = ICON_ATTACH,
+        send = ICON_SEND,
     ));
     s.push_str("</section>");
     s
@@ -1585,6 +1667,17 @@ mod tests {
         assert!(all_full.contains("for=\"topbar-project\""), "topbar must carry the project picker");
         assert!(all_full.contains("action=\"/ui/project\""), "topbar picker must post to the project switch");
         assert!(pm_start.contains("name=\"image\""), "pm composer must offer image attach");
+        // ChatGPT-style composer: one pill, circular icon attach +
+        // circular send — never a nested boxed row or a giant text button.
+        assert!(pm_start.contains("class=\"send-btn\""), "send must be the round icon button");
+        assert!(pm_start.contains("aria-label=\"Send\""), "icon send button must keep its accessible name");
+        assert!(pm_start.contains("image-attach-btn"), "attach must be the round icon button");
+        assert!(pm_start.contains("class=\"image-preview\""), "picked image must preview as a chip above the textarea");
+        assert!(CSS.contains(".send-btn"), "round send button CSS missing");
+        assert!(CSS.contains("border-radius:999px"), "composer buttons must be circular");
+        assert!(!CSS.contains(".composer-row{background"), "composer row must not be a nested grey box");
+        assert!(PAGE_JS.contains("preview-chip"), "image preview chip must be wired");
+        assert!(PAGE_JS.contains("syncComposer"), "composer must auto-grow + toggle send");
         assert!(CSS.contains(".chat-scroll"), "pm chat must scroll internally, not the page");
         assert!(CSS.contains("body:has(.pm-shell)"), "pm page must pin body height so the chat region, not the page, scrolls");
         assert!(PAGE_JS.contains("chat-input"), "chat composers must send on Enter");
