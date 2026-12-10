@@ -2600,7 +2600,11 @@ async fn pm_converse_llm(
     };
     let body = serde_json::json!({
         "messages": messages,
-        "max_tokens": 800,
+        // Free-tier models are often reasoning models: they spend a
+        // large share of the budget thinking before answering, so a
+        // small cap truncates to finish_reason=length with null
+        // content. Give the reply real headroom.
+        "max_tokens": 6000,
         "temperature": 0.4,
     });
     let before = state.router.ledger.all().len();
