@@ -519,9 +519,11 @@ pub fn pm_chat_main(data: &PmChatData) -> String {
     // scrolls), composer pinned at the bottom. The project comes from
     // the topbar — the composer itself is just a chat box.
     let (top, bubbles, bottom, scroll_label) = match &data.draft {
+        // Intro/help rides at the top of the scroll region so the
+        // conversation itself gets the vertical space.
         None => (
-            pm_start_intro(data),
-            pm_log_bubbles(data),
+            String::new(),
+            format!("{}{}", pm_start_intro(data), pm_log_bubbles(data)),
             pm_start_composer(data),
             "Permanent PM conversation log",
         ),
