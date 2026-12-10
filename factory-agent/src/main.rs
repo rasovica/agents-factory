@@ -42,6 +42,7 @@ struct Config {
     human_notes: String,
     prompt_override: String,
     ticket_history: String,
+    experiences: String,
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -89,6 +90,7 @@ fn parse_args() -> Result<Config, String> {
         human_notes: env("FACTORY_HUMAN_NOTES").unwrap_or_default(),
         prompt_override: env("FACTORY_PROMPT_OVERRIDE").unwrap_or_default(),
         ticket_history: env("FACTORY_TICKET_HISTORY").unwrap_or_default(),
+        experiences: env("FACTORY_EXPERIENCES").unwrap_or_default(),
     })
 }
 
@@ -99,25 +101,25 @@ fn tools_for_role(role: &str) -> Vec<&'static str> {
         "dev" => vec![
             "list_files", "read_file", "write_file", "edit_file", "bash",
             "kanban_progress", "kanban_comment", "kanban_block", "kanban_handoff",
-            "kanban_attach_image", "kanban_fetch_image",
+            "kanban_attach_image", "kanban_fetch_image", "remember", "forget",
         ],
         "qa" => vec![
             "list_files", "read_file", "bash", "submit_report",
             "kanban_progress", "kanban_comment", "kanban_block", "kanban_handoff",
-            "kanban_attach_image", "kanban_fetch_image",
+            "kanban_attach_image", "kanban_fetch_image", "remember", "forget",
         ],
         "designer" => vec![
             "list_files", "read_file", "submit_design",
             "kanban_progress", "kanban_comment", "kanban_block",
-            "kanban_attach_image", "kanban_fetch_image",
+            "kanban_attach_image", "kanban_fetch_image", "remember", "forget",
         ],
         "devops" => vec![
             "list_files", "read_file", "bash", "submit_profile",
-            "kanban_progress", "kanban_comment", "kanban_block",
+            "kanban_progress", "kanban_comment", "kanban_block", "remember", "forget",
         ],
         "hr" => vec![
             "list_files", "read_file", "propose_prompt",
-            "kanban_progress", "kanban_comment", "kanban_block",
+            "kanban_progress", "kanban_comment", "kanban_block", "remember", "forget",
         ],
         _ => vec!["kanban_progress", "kanban_comment", "kanban_block"],
     }
@@ -141,6 +143,8 @@ fn tool_schemas(role: &str) -> Vec<Value> {
         json!({"type":"function","function":{"name":"submit_design","description":"Designer: submit the versioned design spec for human approval.","parameters":{"type":"object","properties":{"kind":{"type":"string","enum":["full","lightweight","skipped"]},"summary":{"type":"string"},"decisions":{"type":"array","items":{"type":"string"}},"api_notes":{"type":"string"},"visual_mock":{"type":"string"}},"required":["kind","summary"]}}}),
         json!({"type":"function","function":{"name":"submit_profile","description":"DevOps: propose the initial project profile (human confirms).","parameters":{"type":"object","properties":{"image":{"type":"string"},"test_command":{"type":"string"},"lint_command":{"type":"string"}},"required":["image","test_command"]}}}),
         json!({"type":"function","function":{"name":"propose_prompt","description":"HR: propose a versioned prompt/persona rewrite (human approves).","parameters":{"type":"object","properties":{"role":{"type":"string"},"content":{"type":"string"}},"required":["role","content"]}}}),
+        json!({"type":"function","function":{"name":"remember","description":"Save a lesson to your personal notebook for future tickets (undocumented library bug, codebase quirk, workaround, personal technique/flare). Your notebook is capped — keep entries short, sharp, and worth keeping; forget stale ones. The human can see and edit everything you save.","parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}}),
+        json!({"type":"function","function":{"name":"forget","description":"Remove a stale/wrong note from your personal notebook by its id (ids are shown in brackets in your injected notes).","parameters":{"type":"object","properties":{"experience_id":{"type":"string"}},"required":["experience_id"]}}}),
     ];
     schemas
         .into_iter()
@@ -172,6 +176,9 @@ fn system_prompt(cfg: &Config, ticket: &Value) -> String {
     }
     if !cfg.prompt_override.trim().is_empty() {
         notes.push_str(&format!("\nApproved persona override (HR proposal, human-approved):\n{}\n", cfg.prompt_override));
+    }
+    if !cfg.experiences.trim().is_empty() {
+        notes.push_str(&format!("\n{}\n", cfg.experiences.trim()));
     }
     // Shared ticket chat (spec §4): everyone works from the same thread.
     if !cfg.ticket_history.trim().is_empty() {
@@ -702,6 +709,26 @@ async fn execute_tool(
             let _ = client.post_run("propose-prompt", body).await;
             ToolOutcome::Done
         }
+        "remember" => {
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if text.is_empty() {
+                return ToolOutcome::Result("error: remember requires non-empty text".into());
+            }
+            match client.post_run("remember", json!({"text": text})).await {
+                Ok(resp) => ToolOutcome::Result(format!("saved to your notebook: {resp}")),
+                Err(e) => ToolOutcome::Result(format!("error: could not save note: {e}")),
+            }
+        }
+        "forget" => {
+            let exp_id = args.get("experience_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if exp_id.is_empty() {
+                return ToolOutcome::Result("error: forget requires experience_id".into());
+            }
+            match client.post_run("forget", json!({"experience_id": exp_id})).await {
+                Ok(resp) => ToolOutcome::Result(format!("notebook updated: {resp}")),
+                Err(e) => ToolOutcome::Result(format!("error: could not forget note: {e}")),
+            }
+        }
         other => ToolOutcome::Result(format!("error: unknown tool '{other}'")),
     }
 }
@@ -851,6 +878,8 @@ async fn main() {
                     | "submit_report"
                     | "submit_profile"
                     | "propose_prompt"
+                    | "remember"
+                    | "forget"
             ) {
                 iter_progress = true;
             }

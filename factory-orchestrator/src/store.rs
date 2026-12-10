@@ -10,8 +10,8 @@ use chrono::{DateTime, Utc};
 use redb::{Database, ReadableTable, TableDefinition};
 
 use factory_domain::{
-    Account, Agent, ChatMessage, Design, PmLogMessage, Project, PromptVersion, Run, RunEvent,
-    Ticket, UsageRecord,
+    Account, Agent, AgentExperience, ChatMessage, Design, PmLogMessage, Project, PromptVersion,
+    Run, RunEvent, Ticket, UsageRecord, EXPERIENCE_CHAR_BUDGET,
 };
 
 const TICKETS: TableDefinition<&str, &[u8]> = TableDefinition::new("tickets");
@@ -29,6 +29,8 @@ const HANDOFFS: TableDefinition<&str, &[u8]> = TableDefinition::new("handoffs");
 const CHAT: TableDefinition<&str, &[u8]> = TableDefinition::new("ticket_chat");
 /// project_id -> Vec<PmLogMessage> JSON (the permanent per-project PM log).
 const PM_LOG: TableDefinition<&str, &[u8]> = TableDefinition::new("pm_log");
+/// agent_id -> Vec<AgentExperience> JSON (the agent's own notebook).
+const EXPERIENCES: TableDefinition<&str, &[u8]> = TableDefinition::new("agent_experiences");
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -38,6 +40,8 @@ pub enum StoreError {
     Serde(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("experience budget exceeded ({used} of {limit} chars)")]
+    BudgetExceeded { used: usize, limit: usize },
 }
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -76,6 +80,7 @@ impl Store {
             let _ = write.open_table(HANDOFFS).map_err(|e| StoreError::Redb(e.to_string()))?;
             let _ = write.open_table(CHAT).map_err(|e| StoreError::Redb(e.to_string()))?;
             let _ = write.open_table(PM_LOG).map_err(|e| StoreError::Redb(e.to_string()))?;
+            let _ = write.open_table(EXPERIENCES).map_err(|e| StoreError::Redb(e.to_string()))?;
         }
         write.commit().map_err(|e| StoreError::Redb(e.to_string()))?;
         Ok(Store { db })
@@ -191,6 +196,7 @@ impl Store {
             self.delete_ticket(&t.id)?;
         }
         for a in self.list_agents()?.into_iter().filter(|a| a.project_id == project_id) {
+            self.delete(EXPERIENCES, &a.id)?;
             self.delete(AGENTS, &a.id)?;
         }
         self.delete(PM_LOG, project_id)?;
@@ -214,6 +220,75 @@ impl Store {
             .collect::<Result<Vec<_>>>()?;
         v.sort_by(|a, b| a.id.cmp(&b.id));
         Ok(v)
+    }
+
+    // ── agent experiences (per-agent notebook, budget-capped) ──
+
+    pub fn experiences_for_agent(&self, agent_id: &str) -> Result<Vec<AgentExperience>> {
+        Ok(match self.get(EXPERIENCES, agent_id)? {
+            Some(b) => dec(&b)?,
+            None => Vec::new(),
+        })
+    }
+
+    /// Total characters an agent has used of its experience budget.
+    pub fn experiences_used_chars(&self, agent_id: &str) -> usize {
+        self.experiences_for_agent(agent_id)
+            .map(|v| v.iter().map(|e| e.char_len()).sum())
+            .unwrap_or(0)
+    }
+
+    fn experiences_check_budget(&self, agent_id: &str, replacing_id: Option<&str>, new_len: usize) -> Result<()> {
+        let used: usize = self
+            .experiences_for_agent(agent_id)?
+            .iter()
+            .filter(|e| Some(e.id.as_str()) != replacing_id)
+            .map(|e| e.char_len())
+            .sum();
+        let total = used + new_len;
+        if total > EXPERIENCE_CHAR_BUDGET {
+            return Err(StoreError::BudgetExceeded { used: total, limit: EXPERIENCE_CHAR_BUDGET });
+        }
+        Ok(())
+    }
+
+    /// Add (or replace by id) one experience, enforcing the budget.
+    pub fn add_experience(&self, exp: &AgentExperience) -> Result<()> {
+        self.experiences_check_budget(&exp.agent_id, Some(&exp.id), exp.char_len())?;
+        let mut v = self.experiences_for_agent(&exp.agent_id)?;
+        match v.iter_mut().find(|e| e.id == exp.id) {
+            Some(slot) => *slot = exp.clone(),
+            None => v.push(exp.clone()),
+        }
+        self.put(EXPERIENCES, &exp.agent_id, &enc(&v)?)
+    }
+
+    /// Rewrite one experience's text (budget-checked). False if absent.
+    pub fn update_experience(&self, agent_id: &str, exp_id: &str, text: &str) -> Result<bool> {
+        let new_len = text.chars().count();
+        self.experiences_check_budget(agent_id, Some(exp_id), new_len)?;
+        let mut v = self.experiences_for_agent(agent_id)?;
+        match v.iter_mut().find(|e| e.id == exp_id) {
+            Some(slot) => {
+                slot.text = text.to_string();
+                slot.updated_at = Utc::now();
+                self.put(EXPERIENCES, agent_id, &enc(&v)?)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Remove one experience. False if absent.
+    pub fn delete_experience(&self, agent_id: &str, exp_id: &str) -> Result<bool> {
+        let mut v = self.experiences_for_agent(agent_id)?;
+        let before = v.len();
+        v.retain(|e| e.id != exp_id);
+        if v.len() == before {
+            return Ok(false);
+        }
+        self.put(EXPERIENCES, agent_id, &enc(&v)?)?;
+        Ok(true)
     }
 
     // ── runs ──

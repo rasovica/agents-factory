@@ -16,8 +16,8 @@
 use std::collections::HashMap;
 
 use factory_domain::{
-    Agent, ChatMessage, PmLogKind, PmLogMessage, Priority, Project, PromptVersion, RunEvent, Size,
-    Stage, Ticket,
+    Agent, AgentExperience, ChatMessage, PmLogKind, PmLogMessage, Priority, Project, PromptVersion,
+    RunEvent, Size, Stage, Ticket, EXPERIENCE_CHAR_BUDGET,
 };
 use factory_router::AccountView;
 
@@ -42,7 +42,6 @@ nav.primary{display:flex;gap:.25rem;flex-wrap:wrap}
 nav.primary a{color:#fff;text-decoration:none;padding:.5rem .75rem;border-radius:.375rem;min-height:2.5rem;display:inline-flex;align-items:center}
 nav.primary a[aria-current="page"]{background:#fff;color:var(--ink);font-weight:600}
 main{max-width:88rem;width:100%;margin:0 auto;padding:1rem;flex:1;display:flex;flex-direction:column;min-height:0}
-footer.site{max-width:88rem;margin:0 auto;padding:1rem;color:var(--muted);font-size:.875rem}
 h1{font-size:1.5rem;margin:.5rem 0 1rem}
 h2{font-size:1.25rem;margin:1.5rem 0 .75rem}
 h3{font-size:1rem;margin:.75rem 0 .25rem}
@@ -312,7 +311,6 @@ pub fn page(title: &str, current: &str, next: &str, body: &str, shell: &ShellCon
 <p id="live-status" class="sr-only" role="status" aria-live="polite"></p>
 {}
 </main>
-<footer class="site"><p>agent-factory · localhost only · WCAG 2.2 AA</p></footer>
 <script>{}</script>
 </body>
 </html>"##,
@@ -668,7 +666,33 @@ fn pm_log_bubbles(data: &PmChatData) -> String {
                 s.push_str(r##"<p class="meta">No conversation yet for this project. Say hello below — the PM grills inline in this same log when you describe a change.</p>"##);
             } else {
                 s.push_str(r##"<div class="chat">"##);
-                for m in &data.log {
+                // Consecutive PM *message* turns (estimate + grill
+                // reply, ack + question) render as ONE bubble with
+                // several paragraphs — back-to-back "PM" bubbles look
+                // like the PM talking to itself.
+                let mut i = 0;
+                while i < data.log.len() {
+                    let m = &data.log[i];
+                    if m.author == "PM" && m.kind == PmLogKind::Message {
+                        let mut group: Vec<&PmLogMessage> = Vec::new();
+                        while i < data.log.len() {
+                            let g = &data.log[i];
+                            if g.author == "PM" && g.kind == PmLogKind::Message {
+                                group.push(g);
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let paras: String = group.iter().map(|g| format!("<p>{}</p>", esc(&g.text))).collect();
+                        let when = group.last().unwrap().timestamp.format("%Y-%m-%d %H:%M UTC").to_string();
+                        s.push_str(&format!(
+                            r##"<div class="bb bb-pm"><p class="bb-who">PM</p>{paras}<p class="meta">{when}</p></div>"##,
+                            paras = paras,
+                            when = esc(&when),
+                        ));
+                        continue;
+                    }
                     let cls = if m.author == "PM" { "bb bb-pm" } else { "bb bb-you" };
                     let when = m.timestamp.format("%Y-%m-%d %H:%M UTC").to_string();
                     let mut extra = String::new();
@@ -699,6 +723,7 @@ fn pm_log_bubbles(data: &PmChatData) -> String {
                         extra = extra,
                         when = esc(&when)
                     ));
+                    i += 1;
                 }
                 s.push_str("</div>");
             }
@@ -778,15 +803,31 @@ fn pm_draft_summary(d: &PmDraftView) -> String {
 fn pm_draft_bubbles(d: &PmDraftView) -> String {
     let t = &d.ticket;
     let mut s = String::from(r##"<div class="chat">"##);
+    // Consecutive PM turns (estimate + grill reply) are one bubble —
+    // back-to-back "PM" bubbles look like the PM talking to itself.
+    let mut pm_open = false;
     for turn in &d.history {
         match turn {
             crate::state::ChatTurn::Pm(text) => {
-                s.push_str(&format!(r##"<div class="bb bb-pm"><p class="bb-who">PM</p><p>{}</p></div>"##, esc(text)));
+                if pm_open {
+                    s.push_str(&format!("<p>{}</p>", esc(text)));
+                } else {
+                    s.push_str(&format!(r##"<div class="bb bb-pm"><p class="bb-who">PM</p><p>{}</p>"##, esc(text)));
+                    pm_open = true;
+                }
             }
             crate::state::ChatTurn::You(text) => {
+                if pm_open {
+                    s.push_str("</div>");
+                    pm_open = false;
+                }
                 s.push_str(&format!(r##"<div class="bb bb-you"><p class="bb-who">You</p><p>{}</p></div>"##, esc(text)));
             }
             crate::state::ChatTurn::YouImage { text, image_id, .. } => {
+                if pm_open {
+                    s.push_str("</div>");
+                    pm_open = false;
+                }
                 let text_html = if text.trim().is_empty() {
                     String::new()
                 } else {
@@ -800,6 +841,9 @@ fn pm_draft_bubbles(d: &PmDraftView) -> String {
                 ));
             }
         }
+    }
+    if pm_open {
+        s.push_str("</div>");
     }
     s.push_str("</div>");
     s
@@ -1308,19 +1352,14 @@ pub fn ticket_page(d: &TicketPageData, shell: &ShellContext) -> String {
     page(&format!("Ticket: {}", d.ticket.title), "", &next, &ticket_main(d), shell)
 }
 
-pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], projects: &[Project], shell: &ShellContext) -> String {
+pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], _projects: &[Project], shell: &ShellContext) -> String {
     let mut rows = String::new();
     for a in agents {
-        let project_name = projects
-            .iter()
-            .find(|p| p.id == a.project_id)
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| a.project_id.clone());
         rows.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.0}%</td><td>{:.0}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td><a href=\"/agents/{}\">{}</a></td><td>{}</td><td>{}</td><td>{:.0}%</td><td>{:.0}</td><td>{}</td><td>{}</td></tr>",
+            a.id,
             esc(&a.name),
             esc(a.role.as_str()),
-            esc(&project_name),
             if a.active { "Active" } else { "Inactive" },
             a.score.qa_pass_rate * 100.0,
             a.score.tokens_per_success,
@@ -1329,7 +1368,7 @@ pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], projects: &[Proj
         ));
     }
     if agents.is_empty() {
-        rows.push_str(r##"<tr><td colspan="8">No agents yet. <a href="/projects">Add a project</a> — its team (Designer, Dev, QA, DevOps, HR) is created automatically — or use “Set up project team” on an existing project there.</td></tr>"##);
+        rows.push_str(r##"<tr><td colspan="7">No agents yet. <a href="/projects">Add a project</a> — its team (Designer, Dev, QA, DevOps, HR) is created automatically — or use “Set up project team” on an existing project there.</td></tr>"##);
     }
     let mut pending = String::new();
     for p in prompts.iter().filter(|p| !p.approved) {
@@ -1361,7 +1400,7 @@ pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], projects: &[Proj
 <p>The <strong>PM</strong> is built into the orchestrator (host-side, no container — it grills you on every ticket). Each project gets its own roster of <strong>Designer, Dev, QA, DevOps and HR</strong> agents, run in ephemeral containers; QA always runs separately from Dev, and HR keeps the scorecards below. Adding a project creates this team automatically (or use <a href="/projects">Projects → Set up project team</a> for projects added earlier).</p></section>
 <section aria-labelledby="roster-h"><h2 id="roster-h">Roster &amp; scorecards</h2>
 <table><caption>Per-project agent roster with HR scorecards</caption>
-<thead><tr><th scope="col">Name</th><th scope="col">Role</th><th scope="col">Project</th><th scope="col">Status</th><th scope="col">QA pass</th><th scope="col">Tokens / success</th><th scope="col">Loop incidents</th><th scope="col">Stack fit</th></tr></thead>
+<thead><tr><th scope="col">Name</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">QA pass</th><th scope="col">Tokens / success</th><th scope="col">Loop incidents</th><th scope="col">Stack fit</th></tr></thead>
 <tbody>{rows}</tbody></table></section>
 <section aria-labelledby="prompts-h"><h2 id="prompts-h">HR prompt proposals</h2>
 <div id="prompts"><ul>{pending}</ul>
@@ -1370,6 +1409,99 @@ pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], projects: &[Proj
 <tbody>{versions}</tbody></table></div></section>"##
     );
     page("Agents", "/agents", "/agents", &body, shell)
+}
+
+pub fn experiences_fragment(agent_id: &str, exps: &[AgentExperience], used_chars: usize) -> String {
+    let mut s = String::new();
+    s.push_str(&format!(
+        "<p class=\"meta\">Personal notebook — max {} chars: {} / {}</p><ul class=\"experiences-list\">",
+        EXPERIENCE_CHAR_BUDGET, used_chars, EXPERIENCE_CHAR_BUDGET
+    ));
+    if exps.is_empty() {
+        s.push_str("<li class=\"meta\">No experiences yet. The agent adds its own lessons during runs with &ldquo;remember&rdquo;; you can add or remove notes here too.</li>");
+    }
+    for e in exps {
+        s.push_str(&format!(
+            "<li><strong>({} chars)</strong> {} <form hx-post=\"/ui/experiences/{}/{}/edit\" hx-target=\"#experiences-list\" hx-swap=\"innerHTML\" style=\"display:inline\"><label class=\"sr-only\" for=\"exp-edit-{}\">Edit experience</label><input id=\"exp-edit-{}\" name=\"text\" type=\"text\" value=\"{}\" required><button type=\"submit\" id=\"btn-exp-edit-{}\">Save</button></form> <form hx-post=\"/ui/experiences/{}/{}/delete\" hx-target=\"#experiences-list\" hx-swap=\"innerHTML\" style=\"display:inline\"><button type=\"submit\" id=\"btn-exp-del-{}\" aria-label=\"Delete experience\">✕ Delete</button></form></li>",
+            e.char_len(),
+            esc(&e.text),
+            agent_id,
+            e.id,
+            e.id,
+            e.id,
+            esc(&e.text),
+            e.id,
+            agent_id,
+            e.id,
+            e.id,
+        ));
+    }
+    s.push_str("</ul>");
+    s.push_str(&format!(
+        "<form hx-post=\"/ui/experiences/{}/add\" hx-target=\"#experiences-list\" hx-swap=\"innerHTML\"><label for=\"exp-new\">Add experience</label><input id=\"exp-new\" name=\"text\" type=\"text\" placeholder=\"e.g. serde_json needs #[serde(default)] on optional fields\" required><button type=\"submit\" class=\"primary\">Add experience</button></form>",
+        agent_id
+    ));
+    s
+}
+
+pub fn agent_page(
+    agent: &Agent,
+    prompts: &[PromptVersion],
+    projects: &[Project],
+    experiences: &[AgentExperience],
+    used_chars: usize,
+    shell: &ShellContext,
+) -> String {
+    let project_name = projects
+        .iter()
+        .find(|p| p.id == agent.project_id)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| agent.project_id.clone());
+
+    // Prompts are per-role; show the active (latest approved) one,
+    // falling back to the newest proposal for the role.
+    let prompt = prompts
+        .iter()
+        .find(|p| p.agent_role == agent.role && p.approved)
+        .or_else(|| prompts.iter().find(|p| p.agent_role == agent.role))
+        .map(|p| p.content.clone())
+        .unwrap_or_default();
+
+    let body = format!(
+        "<p><a href=\"/agents\">← All agents</a></p><h1>{name}</h1>\
+<section aria-labelledby=\"agent-h\"><h2 id=\"agent-h\">Agent details</h2>\
+<table><caption>Agent {name}</caption><tbody>\
+<tr><th scope=\"row\">Name</th><td>{name}</td></tr>\
+<tr><th scope=\"row\">Role</th><td>{role}</td></tr>\
+<tr><th scope=\"row\">Project</th><td>{project}</td></tr>\
+<tr><th scope=\"row\">Status</th><td>{status}</td></tr>\
+<tr><th scope=\"row\">QA pass rate</th><td>{qa_pass:.1}%</td></tr>\
+<tr><th scope=\"row\">Tokens per success</th><td>{tokens:.1}</td></tr>\
+<tr><th scope=\"row\">Loop incidents</th><td>{loops}</td></tr>\
+<tr><th scope=\"row\">Stack fit</th><td>{stack}</td></tr>\
+</tbody></table></section>\
+<section aria-labelledby=\"prompt-h\"><h2 id=\"prompt-h\">Prompt</h2>\
+<p class=\"meta\">The active prompt for the {role} role (shared by every {role} agent in this project). Saving replaces it immediately — HR proposals are for agent-suggested changes.</p>\
+<form hx-post=\"/ui/prompts/{agent_id}/edit\">\
+<label for=\"agent-prompt\">Prompt text</label>\
+<textarea id=\"agent-prompt\" name=\"content\" rows=\"12\" placeholder=\"No prompt override for this role yet — write one here.\">{prompt}</textarea>\
+<button type=\"submit\" class=\"primary\">Save prompt</button></form></section>\
+<section aria-labelledby=\"exp-h\"><h2 id=\"exp-h\">Experiences</h2>\
+<p class=\"meta\">This agent's personal notebook: lessons it keeps from working on this project — undocumented library bugs, codebase quirks, workarounds, personal flare. It curates them during runs (remember/forget) and they're injected into its context next time (~10% of a model window). You can edit or delete anything here.</p>\
+<div id=\"experiences-list\">{exp_fragment}</div></section>",
+        name = esc(&agent.name),
+        role = esc(agent.role.as_str()),
+        project = esc(&project_name),
+        status = if agent.active { "Active" } else { "Inactive" },
+        qa_pass = agent.score.qa_pass_rate * 100.0,
+        tokens = agent.score.tokens_per_success,
+        loops = agent.score.loop_incidents,
+        stack = esc(&agent.stack_fit.join(", ")),
+        agent_id = agent.id,
+        prompt = esc(&prompt),
+        exp_fragment = experiences_fragment(&agent.id, experiences, used_chars),
+    );
+    page(&format!("Agent {}", agent.name), "/agents", "/agents", &body, shell)
 }
 
 pub fn router_main(

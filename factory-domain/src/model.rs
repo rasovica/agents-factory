@@ -421,6 +421,54 @@ pub enum RunEventKind {
     Resumed,
 }
 
+/// A single hard-won lesson an agent chose to keep: an undocumented
+/// library bug, a codebase quirk, a workaround, personal flare —
+/// whatever helps it perform. Written by the agent itself during runs
+/// (remember/forget tools), editable by the human on the agent page.
+/// Total size across one agent is capped at roughly 10% of a typical
+/// model context window, so the notebook stays sharp instead of
+/// becoming a dump.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentExperience {
+    pub id: String,
+    pub agent_id: String,
+    pub project_id: String,
+    pub text: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    /// Ticket the lesson came from, when known.
+    pub source_ticket_id: Option<String>,
+}
+
+impl AgentExperience {
+    pub fn new(
+        id: impl Into<String>,
+        agent_id: impl Into<String>,
+        project_id: impl Into<String>,
+        text: impl Into<String>,
+    ) -> AgentExperience {
+        let now = Utc::now();
+        AgentExperience {
+            id: id.into(),
+            agent_id: agent_id.into(),
+            project_id: project_id.into(),
+            text: text.into(),
+            created_at: now,
+            updated_at: now,
+            source_ticket_id: None,
+        }
+    }
+
+    pub fn char_len(&self) -> usize {
+        self.text.chars().count()
+    }
+}
+
+/// Per-agent experience budget in characters: ~10% of the working
+/// context of a typical 128k-token model, reserved for the agent's
+/// own curated notes. Enforced by the store on every write.
+pub const EXPERIENCE_CHAR_BUDGET: usize = 12_000;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptVersion {
     pub id: String,

@@ -41,7 +41,7 @@ pub fn generate_token() -> String {
 /// Designer cannot move Dev cards (no `run:handoff`), QA cannot edit code
 /// (no `worktree:write` — note the agent also strips the tool), etc.
 pub fn capabilities_for_role(role: &AgentRole) -> Vec<String> {
-    let base = ["ticket:read", "run:progress", "run:comment", "run:block", "chat"];
+    let base = ["ticket:read", "run:progress", "run:comment", "run:block", "chat", "experience:write"];
     let caps: Vec<&str> = match role {
         AgentRole::Pm => vec!["ticket:read", "run:progress", "run:comment", "chat"],
         AgentRole::Designer => {

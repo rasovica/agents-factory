@@ -22,9 +22,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use factory_domain::{
-    Account, Agent, AgentRole, ChatKind, ChatMessage, Design, DesignKind, PmLogKind, PmLogMessage,
-    Priority, Project, Profile, RunEvent, RunEventKind, RunStatus, RunTokenInfo, Size, Stage,
-    StageEvent, Ticket,
+    Account, Agent, AgentRole, AgentExperience, ChatKind, ChatMessage, Design, DesignKind,
+    EXPERIENCE_CHAR_BUDGET, PmLogKind, PmLogMessage, Priority, Project, Profile, RunEvent,
+    RunEventKind, RunStatus, RunTokenInfo, Size, Stage, StageEvent, Ticket,
 };
 use factory_router::{PoolAccount, RouterError};
 
@@ -35,7 +35,6 @@ use crate::scheduler;
 use crate::state::{self, AppState};
 use crate::templates;
 use crate::tokens;
-
 pub const HTMX_JS: &str = include_str!("../static/htmx.min.js");
 
 type ApiError = (StatusCode, Json<Value>);
@@ -442,6 +441,8 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/runs/{id}/block", post(run_block_ep))
         .route("/api/runs/{id}/handoff", post(run_handoff_ep))
         .route("/api/runs/{id}/propose-prompt", post(run_propose_prompt_ep))
+        .route("/api/runs/{id}/remember", post(run_remember_ep))
+        .route("/api/runs/{id}/forget", post(run_forget_ep))
         .route("/api/runs/{id}/control", get(run_control_ep))
         // Projects / agents
         .route("/api/projects", post(create_project).get(list_projects))
@@ -471,6 +472,10 @@ pub fn build_app(state: AppState) -> Router {
         .route("/ui/tickets/{id}/images/{image_id}", get(chat_image_ep))
         .route("/ui/pm-chat/images/{project_id}/{image_id}", get(pm_chat_image_ep))
         .route("/agents", get(agents_page_ep))
+        .route("/agents/{id}", get(agent_page_ep))
+        // Agent experiences (per-agent notebook, ~10% of model context)
+        .route("/api/experiences/{agent_id}", get(list_experiences_ep))
+        .route("/api/experiences", post(add_experience_ep))
         .route("/router", get(router_page_ep))
         .route("/projects", get(projects_page_ep))
         .route("/setup", get(setup_page_ep))
@@ -511,6 +516,10 @@ pub fn build_app(state: AppState) -> Router {
         .route("/ui/projects/{id}/setup-team", post(ui_setup_team))
         .route("/ui/prompts/{id}/approve", post(ui_approve_prompt))
         .route("/ui/prompts/{id}/rollback", post(ui_rollback_prompt))
+        .route("/ui/prompts/{agent_id}/edit", post(ui_edit_agent_prompt))
+        .route("/ui/experiences/{agent_id}/add", post(ui_add_experience))
+        .route("/ui/experiences/{agent_id}/{exp_id}/edit", post(ui_edit_experience))
+        .route("/ui/experiences/{agent_id}/{exp_id}/delete", post(ui_delete_experience))
         // Static (vendored, served locally — no runtime CDN)
         .route("/static/app.css", get(static_css))
         .route("/static/htmx.min.js", get(static_htmx))
@@ -553,6 +562,7 @@ fn gated_path(path: &str) -> bool {
         || path == "/pm"
         || path == "/partials/board"
         || path == "/agents"
+        || path.starts_with("/agents/")
         || path == "/projects"
         || path.starts_with("/tickets/")
 }
@@ -1619,6 +1629,57 @@ async fn run_propose_prompt_ep(
     Ok(Json(json!({"ok": true, "prompt_id": proposal.id})))
 }
 
+/// The agent curates its own notebook: `remember` appends a lesson it
+/// just learned (budget-capped at ~10% of a model context).
+async fn run_remember_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let (run, _info) = authorized_run(&state, &headers, &id, "experience:write")?;
+    let text = body.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if text.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "text is required"));
+    }
+    let project_id = state
+        .store
+        .get_ticket(&run.ticket_id)
+        .map_err(store_err)?
+        .map(|t| t.project_id)
+        .unwrap_or_default();
+    let mut exp = AgentExperience::new(Uuid::new_v4().to_string(), &run.agent_id, project_id, text);
+    exp.source_ticket_id = Some(run.ticket_id.clone());
+    let exp_id = exp.id.clone();
+    state.store.add_experience(&exp).map_err(store_err)?;
+    record_run_event(&state, &run, RunEventKind::StepCompleted,
+        &format!("Remembered: {text}"), true);
+    let used = state.store.experiences_used_chars(&run.agent_id);
+    Ok(Json(json!({"ok": true, "experience_id": exp_id, "used_chars": used, "budget": EXPERIENCE_CHAR_BUDGET})))
+}
+
+/// The agent prunes its own notebook: `forget` removes a stale lesson
+/// by the id shown in its injected notes.
+async fn run_forget_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let (run, _info) = authorized_run(&state, &headers, &id, "experience:write")?;
+    let exp_id = body.get("experience_id").or_else(|| body.get("id")).and_then(|v| v.as_str()).unwrap_or("").trim();
+    if exp_id.is_empty() {
+        return Err(err(StatusCode::BAD_REQUEST, "experience_id is required"));
+    }
+    let removed = state.store.delete_experience(&run.agent_id, exp_id).map_err(store_err)?;
+    if removed {
+        record_run_event(&state, &run, RunEventKind::StepCompleted,
+            &format!("Forgot experience {exp_id}"), true);
+    }
+    let used = state.store.experiences_used_chars(&run.agent_id);
+    Ok(Json(json!({"ok": true, "removed": removed, "used_chars": used, "budget": EXPERIENCE_CHAR_BUDGET})))
+}
+
 async fn run_control_ep(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2617,6 +2678,141 @@ async fn agents_page_ep(
     Ok(Html(templates::agents_page(&agents, &prompts, &projects, &shell)))
 }
 
+async fn agent_page_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let shell = shell_context(&state, &headers);
+    let agent = state.store.get_agent(&id).map_err(store_err)?.ok_or_else(|| err(StatusCode::NOT_FOUND, "agent not found"))?;
+    let prompts = state.store.list_prompts().map_err(store_err)?;
+    let projects = state.store.list_projects().map_err(store_err)?;
+    let experiences = state.store.experiences_for_agent(&id).map_err(store_err)?;
+    let used = state.store.experiences_used_chars(&id);
+    Ok(Html(templates::agent_page(&agent, &prompts, &projects, &experiences, used, &shell)))
+}
+
+async fn list_experiences_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+) -> Result<(HeaderMap, Json<Vec<factory_domain::AgentExperience>>), ApiError> {
+    require_human(&state, &headers)?;
+    let exp = state.store.experiences_for_agent(&agent_id).map_err(store_err)?;
+    Ok((HeaderMap::new(), Json(exp)))
+}
+
+async fn add_experience_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<(HeaderMap, Json<Value>), ApiError> {
+    require_human(&state, &headers)?;
+    let agent_id = body.get("agent_id").and_then(|v| v.as_str()).ok_or_else(|| {
+        err(StatusCode::BAD_REQUEST, "agent_id is required")
+    })?;
+    let text = body.get("text").and_then(|v| v.as_str()).ok_or_else(|| {
+        err(StatusCode::BAD_REQUEST, "text is required")
+    })?;
+    let agent = state.store.get_agent(agent_id).map_err(store_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "agent not found"))?;
+    let exp = AgentExperience::new(
+        Uuid::new_v4().to_string(),
+        agent_id,
+        agent.project_id.clone(),
+        text,
+    );
+    state.store.add_experience(&exp).map_err(store_err)?;
+    let used = state.store.experiences_used_chars(agent_id);
+    Ok((
+        HeaderMap::new(),
+        Json(json!({"ok": true, "used_chars": used, "budget": EXPERIENCE_CHAR_BUDGET})),
+    ))
+}
+
+#[derive(Deserialize)]
+struct ExperienceForm {
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct PromptEditForm {
+    content: String,
+}
+
+fn experiences_fragment_html(state: &AppState, agent_id: &str) -> Result<Html<String>, ApiError> {
+    let exps = state.store.experiences_for_agent(agent_id).map_err(store_err)?;
+    let used = state.store.experiences_used_chars(agent_id);
+    Ok(Html(templates::experiences_fragment(agent_id, &exps, used)))
+}
+
+/// Save the editable prompt for an agent's role: this is the active
+/// (approved) prompt the scheduler injects into future runs.
+async fn ui_edit_agent_prompt(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+    Form(form): Form<PromptEditForm>,
+) -> Result<(HeaderMap, Json<Value>), ApiError> {
+    require_human(&state, &headers)?;
+    let agent = state.store.get_agent(&agent_id).map_err(store_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "agent not found"))?;
+    let version = factory_domain::PromptVersion {
+        id: Uuid::new_v4().to_string(),
+        agent_role: agent.role.clone(),
+        content: form.content,
+        approved: true,
+        approved_at: Some(Utc::now()),
+        created_at: Utc::now(),
+    };
+    state.store.put_prompt(&version).map_err(store_err)?;
+    let mut out = HeaderMap::new();
+    out.insert("HX-Redirect", HeaderValue::from_str(&format!("/agents/{agent_id}")).unwrap());
+    Ok((out, Json(json!({"ok": true}))))
+}
+
+async fn ui_add_experience(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+    Form(form): Form<ExperienceForm>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let agent = state.store.get_agent(&agent_id).map_err(store_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "agent not found"))?;
+    let exp = AgentExperience::new(Uuid::new_v4().to_string(), &agent_id, agent.project_id, form.text);
+    state.store.add_experience(&exp).map_err(store_err)?;
+    experiences_fragment_html(&state, &agent_id)
+}
+
+async fn ui_edit_experience(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((agent_id, exp_id)): Path<(String, String)>,
+    Form(form): Form<ExperienceForm>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let ok = state.store.update_experience(&agent_id, &exp_id, &form.text).map_err(store_err)?;
+    if !ok {
+        return Err(err(StatusCode::NOT_FOUND, "experience not found"));
+    }
+    experiences_fragment_html(&state, &agent_id)
+}
+
+async fn ui_delete_experience(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((agent_id, exp_id)): Path<(String, String)>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let ok = state.store.delete_experience(&agent_id, &exp_id).map_err(store_err)?;
+    if !ok {
+        return Err(err(StatusCode::NOT_FOUND, "experience not found"));
+    }
+    experiences_fragment_html(&state, &agent_id)
+}
+
 async fn router_page_ep(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2937,26 +3133,31 @@ async fn pm_converse_llm(
         }
     };
     match pm::parse_reply(&content) {
-        Some(r) => Some(r),
+        Some(mut r) => {
+            // Even a successfully parsed reply gets its bubble text
+            // scrubbed: a model that nests JSON inside "text" must
+            // never put raw markup in front of the human.
+            r.text = r.text.as_deref().and_then(pm::bubble_text);
+            Some(r)
+        }
         None => {
             // The model replied in prose despite the JSON instruction —
             // show its words as the PM bubble rather than discarding a
             // real LLM reply (no structured updates this turn). But
-            // never dump raw JSON markup into the human's chat: if the
-            // content is JSON-shaped, salvage only its "text" field.
+            // never dump raw JSON markup into the human's chat: pure
+            // JSON salvages only its "text" field, prose+JSON keeps
+            // only the prose, broken JSON falls back deterministically.
             eprintln!("[pm] converse: reply was not structured JSON; salvaging text");
             let trimmed = content.trim();
             if trimmed.is_empty() {
                 None
             } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                match v.get("text").and_then(|t| t.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(t) => Some(pm::PmReply { text: Some(t.to_string()), ..Default::default() }),
+                match v.get("text").and_then(|t| t.as_str()).and_then(pm::bubble_text) {
+                    Some(t) => Some(pm::PmReply { text: Some(t), ..Default::default() }),
                     None => None,
                 }
-            } else if trimmed.starts_with('{') || trimmed.starts_with("```") {
-                None // broken JSON: the deterministic bubble beats raw markup
             } else {
-                Some(pm::PmReply { text: Some(trimmed.to_string()), ..Default::default() })
+                pm::bubble_text(trimmed).map(|t| pm::PmReply { text: Some(t), ..Default::default() })
             }
         }
     }
@@ -2969,7 +3170,7 @@ async fn pm_converse_llm(
 fn pm_fallback_bubble(ticket: &Ticket) -> (String, Option<String>) {
     if ticket.can_handoff() {
         return (
-            "That's everything I need — the PM checklist is met and the ticket is ready to create (button above). Or keep chatting if you want changes.".into(),
+            "That's everything I need — criteria, constraints and the design call are captured, so the PM checklist is met. Keep chatting if you want changes.".into(),
             None,
         );
     }
@@ -3875,7 +4076,8 @@ mod profile_file_tests {
         assert_eq!(names, vec!["Cosmo", "Dex", "Juniper", "Koda", "Pippa", "Tilly"]);
         // Backfill is idempotent — also after a rename (quota is per
         // role, not per name, so a renamed agent is never re-created).
-        let mut renamed = agents.iter().find(|a| a.role == AgentRole::Dev).unwrap().clone();
+        // Rename "Dex" specifically so the freed name below is stable.
+        let mut renamed = agents.iter().find(|a| a.name == "Dex").unwrap().clone();
         renamed.name = "Renamed Dev".into();
         state.store.put_agent(&renamed).unwrap();
         let created = ensure_project_team(&state, &p).unwrap();
@@ -3990,7 +4192,11 @@ mod profile_file_tests {
         assert!(!html.contains("Juno"), "project B HR must NOT show on A's roster");
 
         // Rename: clash within the project is a 409, a fresh name works.
-        let deva = all.iter().find(|a| a.project_id == pa && a.role == AgentRole::Dev).unwrap();
+        // (Use the *other* dev's actual name — `find` order is by UUID,
+        // so hardcoding "Koda" would flake whenever deva IS Koda.)
+        let devs_a: Vec<&Agent> = all.iter().filter(|a| a.project_id == pa && a.role == AgentRole::Dev).collect();
+        let deva = devs_a[0];
+        let other_dev_name = devs_a[1].name.clone();
         let res = app
             .clone()
             .oneshot(
@@ -3998,7 +4204,7 @@ mod profile_file_tests {
                     .method("POST")
                     .uri(format!("/api/agents/{}/rename", deva.id))
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"name":"Koda"}"#))
+                    .body(Body::from(format!(r#"{{"name":"{other_dev_name}"}}"#)))
                     .unwrap(),
             )
             .await
@@ -4051,6 +4257,228 @@ mod profile_file_tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Agent subpage: personal notebook (budget-capped), editable
+    /// prompt, and the agent-curated remember/forget run endpoints.
+    #[tokio::test]
+    async fn agent_page_experiences_prompt_and_remember() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = std::env::temp_dir().join(format!("factory-exp-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::state::Config {
+            bind: "127.0.0.1:4319".parse().unwrap(),
+            db_path: dir.join("factory.redb"),
+            keys_path: dir.join("router-keys.json"),
+            container_mode: crate::podman::ContainerMode::Local,
+            agent_bin: std::path::PathBuf::new(),
+            access_token: None,
+            concurrency: 1,
+        };
+        let state = crate::bootstrap(config).expect("bootstrap");
+        let store = state.store.clone();
+        add_account_internal(&state, "t", "https://openrouter.ai/api/v1", "sk-test", vec![]).expect("account");
+        let app = build_app(state);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/projects")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"one","path":"/tmp/one"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let project_id = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let dev = store
+            .list_agents()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.role == AgentRole::Dev)
+            .expect("seeded dev");
+
+        // JSON add + list round-trip.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/experiences")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"agent_id":"{}","text":"undocumented bug: foo() drops the last field"}}"#, dev.id)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["budget"], 12_000);
+        assert!(v["used_chars"].as_u64().unwrap() > 0);
+
+        // Agent subpage shows the notebook and the prompt editor.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/agents/{}", dev.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let html = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(html.contains("undocumented bug: foo() drops the last field"), "notebook on subpage: {html}");
+        assert!(html.contains("Experiences"), "experiences section");
+        assert!(html.contains("Prompt"), "prompt section");
+        assert!(html.contains(&dev.name), "agent name heading");
+
+        // UI add returns the refreshed fragment.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/ui/experiences/{}/add", dev.id))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("text=second+note"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let frag = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(frag.contains("second note"), "fragment after UI add: {frag}");
+
+        // UI delete removes the first note.
+        let first_id = store.experiences_for_agent(&dev.id).unwrap()[0].id.clone();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/ui/experiences/{}/{first_id}/delete", dev.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let frag = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!frag.contains("undocumented bug"), "note gone after delete: {frag}");
+        assert!(frag.contains("second note"), "other note survives");
+
+        // Prompt edit saves an approved role prompt + redirects back.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/ui/prompts/{}/edit", dev.id))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("content=You+are+Dex.+Be+quirky."))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let hx = res.headers().get("hx-redirect").unwrap().to_str().unwrap().to_string();
+        assert_eq!(hx, format!("/agents/{}", dev.id));
+        assert_eq!(
+            store.active_prompt(&AgentRole::Dev).unwrap().as_deref(),
+            Some("You are Dex. Be quirky.")
+        );
+
+        // Budget is enforced: 12k+ chars fails.
+        let big = "x".repeat(12_001);
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/experiences")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"agent_id":"{}","text":"{big}"}}"#, dev.id)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!res.status().is_success(), "over-budget note must fail, got {}", res.status());
+
+        // Agent-curated remember/forget through a run token.
+        let ticket = Ticket::new("t-exp", "Learn something", &project_id, Size::M, Priority::Normal);
+        store.put_ticket(&ticket).unwrap();
+        let plain = crate::tokens::generate_token();
+        let run = factory_domain::Run {
+            id: "run-exp-1".into(),
+            ticket_id: "t-exp".into(),
+            role: AgentRole::Dev,
+            agent_id: dev.id.clone(),
+            token_hash: crate::tokens::hash_token(&plain),
+            status: RunStatus::Running,
+            steps: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cost: 0.0,
+            started_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.put_run(&run).unwrap();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/runs/run-exp-1/remember")
+                    .header("authorization", format!("Bearer {plain}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"text":"agent-taught note"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "remember with run token");
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let exp_id = v["experience_id"].as_str().unwrap().to_string();
+        assert!(store
+            .experiences_for_agent(&dev.id)
+            .unwrap()
+            .iter()
+            .any(|e| e.id == exp_id && e.text == "agent-taught note" && e.project_id == project_id));
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/runs/run-exp-1/forget")
+                    .header("authorization", format!("Bearer {plain}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"experience_id":"{exp_id}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "forget with run token");
+        assert!(!store.experiences_for_agent(&dev.id).unwrap().iter().any(|e| e.id == exp_id));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

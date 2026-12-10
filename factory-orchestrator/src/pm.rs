@@ -367,8 +367,9 @@ set by you — never ask the human to pick them) and the grill checklist: testab
 criteria and constraints at minimum. Grill conversationally: acknowledge briefly, then ask ONE \
 focused question at a time. When the human answers, distil their words into the structured fields \
 below (criteria one per line, plain and testable). If the human argues the ticket is detailed \
-enough already, put their case in skip_case. If the checklist is already met, say so and invite \
-them to create the ticket — do not invent more questions.\n\
+enough already, put their case in skip_case. If the checklist is already met, briefly confirm in \
+one short sentence what you captured and ask nothing more — never tell the human to create \
+anything or click anything; the create control is right there in the UI.\n\
 {ctx}\n\
 Reply with ONLY a JSON object, no prose outside it:\n\
 {{\"text\": \"<what the human sees>\", \"criteria\": \"<optional, one per line>\", \
@@ -428,6 +429,31 @@ pub fn parse_reply(content: &str) -> Option<PmReply> {
         return None;
     }
     serde_json::from_str::<PmReply>(&content[start..=end]).ok()
+}
+
+/// Chat-safe bubble text from raw model output: model JSON (or a code
+/// fence around it) is never shown to the human. Cuts the text at the
+/// first `{` or code fence — anything from there on is markup, not
+/// conversation. Returns None when nothing chat-like remains (pure
+/// JSON replies), so callers fall back to the deterministic bubble.
+pub fn bubble_text(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let mut end = t.len();
+    if let Some(i) = t.find('{') {
+        end = end.min(i);
+    }
+    if let Some(i) = t.find("```") {
+        end = end.min(i);
+    }
+    let prose = t[..end].trim().trim_end_matches(':').trim();
+    if prose.is_empty() {
+        None
+    } else {
+        Some(prose.to_string())
+    }
 }
 
 /// Apply structured updates from a PM reply to the draft ticket.
@@ -597,6 +623,22 @@ mod tests {
             Some("Toggle switches theme instantly\nChoice persists after restart\nNo flash on load")
         );
         assert_eq!(arr.constraints.as_deref(), Some("CSS-only change"));
+    }
+
+    #[test]
+    fn bubble_text_never_shows_raw_json() {
+        // Pure JSON reply: nothing chat-like remains.
+        assert_eq!(bubble_text(r#"{"text":"hi","criteria":["a"]}"#), None);
+        // Fenced JSON: nothing chat-like remains.
+        assert_eq!(bubble_text("```json\n{\"text\":\"hi\"}\n```"), None);
+        // Prose + trailing JSON: keep only the prose.
+        assert_eq!(
+            bubble_text("Got it — noted.\n{\"text\":\"x\",\"constraints\":\"y\"}").as_deref(),
+            Some("Got it — noted.")
+        );
+        // Plain prose passes through untouched.
+        assert_eq!(bubble_text("What should the toggle be called?").as_deref(), Some("What should the toggle be called?"));
+        assert_eq!(bubble_text("   \n "), None);
     }
 
     #[test]

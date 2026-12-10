@@ -328,6 +328,21 @@ async fn run_subrun(
     if !prompt_override.trim().is_empty() {
         env.insert("FACTORY_PROMPT_OVERRIDE".into(), prompt_override);
     }
+    // The agent's own notebook (~10% of a model context, curated by the
+    // agent itself): injected so lessons from past tickets compound.
+    // Lines carry the experience id in brackets so `forget` can target
+    // a specific note during the run.
+    let experiences = state.store.experiences_for_agent(&agent_id).unwrap_or_default();
+    if !experiences.is_empty() {
+        let lines: Vec<String> = experiences
+            .iter()
+            .map(|e| format!("- [{}] {}", e.id, e.text))
+            .collect();
+        env.insert(
+            "FACTORY_EXPERIENCES".into(),
+            format!("Your personal notes from past tickets (yours to curate — use remember/forget):\n{}", lines.join("\n")),
+        );
+    }
     if let Some(p) = &project {
         if !p.profile.test_command.is_empty() {
             env.insert("FACTORY_TEST_COMMAND".into(), p.profile.test_command.clone());
