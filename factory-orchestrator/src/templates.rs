@@ -119,6 +119,7 @@ body:has(.pm-shell){height:100vh;overflow:hidden}
 .composer:focus-within{outline:3px solid var(--focus);outline-offset:2px}
 .composer textarea{border:none;max-width:none;width:100%;resize:vertical;min-height:3.5rem;padding:0}
 .composer textarea:focus-visible{outline:none}
+.draft-actions{overflow-y:auto;max-height:55vh}
 .composer-row{display:flex;gap:.75rem;align-items:center;flex-wrap:wrap;margin-top:.5rem}
 .composer-row label{margin:0}
 .composer-row input[type=file]{width:auto;max-width:16rem;border:none;padding:0}
@@ -634,7 +635,7 @@ fn pm_start_composer(data: &PmChatData) -> String {
 <input id="pm-image" name="image" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
 <button class="primary" id="btn-pm-send" type="submit">Send</button>
 </div>
-<p id="pm-start-help" class="meta">No form to fill in — the project is the one in the top bar. The PM derives the ticket title and description from your message, posts its size/priority estimate, then grills you right here in the log.</p>
+<p id="pm-start-help" class="meta">Project comes from the top bar. The PM derives the title/description from your message and grills you here.</p>
 </form>"##.to_string()
 }
 
@@ -699,7 +700,9 @@ fn pm_draft_bubbles(d: &PmDraftView) -> String {
 fn pm_draft_bottom(d: &PmDraftView) -> String {
     let t = &d.ticket;
     let ready = t.can_handoff();
-    let mut s = String::new();
+    // Bounded scroll: on short viewports the skip/discard forms must
+    // never push the composer (or themselves) off-screen unreachable.
+    let mut s = String::from(r##"<div class="draft-actions">"##);
     // Same composer as intake: replies carry no structured fields —
     // the PM (LLM, or deterministic fallback) files them into the
     // draft itself. The Create button appears when the checklist is met.
@@ -732,6 +735,7 @@ fn pm_draft_bottom(d: &PmDraftView) -> String {
 <form hx-post="/ui/pm-chat/{id}/discard" hx-target="#pm-main" hx-swap="outerHTML"><div class="actions"><button id="btn-pm-discard" class="danger" type="submit">Discard draft</button></div></form>"##,
         id = d.id
     ));
+    s.push_str("</div>");
     s
 }
 
