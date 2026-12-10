@@ -2638,13 +2638,22 @@ async fn pm_converse_llm(
         None => {
             // The model replied in prose despite the JSON instruction —
             // show its words as the PM bubble rather than discarding a
-            // real LLM reply (no structured updates this turn).
-            eprintln!("[pm] converse: reply was not structured JSON; showing raw text");
-            let text = content.trim().to_string();
-            if text.is_empty() {
+            // real LLM reply (no structured updates this turn). But
+            // never dump raw JSON markup into the human's chat: if the
+            // content is JSON-shaped, salvage only its "text" field.
+            eprintln!("[pm] converse: reply was not structured JSON; salvaging text");
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
                 None
+            } else if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                match v.get("text").and_then(|t| t.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(t) => Some(pm::PmReply { text: Some(t.to_string()), ..Default::default() }),
+                    None => None,
+                }
+            } else if trimmed.starts_with('{') || trimmed.starts_with("```") {
+                None // broken JSON: the deterministic bubble beats raw markup
             } else {
-                Some(pm::PmReply { text: Some(text), ..Default::default() })
+                Some(pm::PmReply { text: Some(trimmed.to_string()), ..Default::default() })
             }
         }
     }

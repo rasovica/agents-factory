@@ -308,16 +308,41 @@ pub struct PmReply {
     /// Chat bubble text for the human (question, confirmation, …).
     pub text: Option<String>,
     /// Testable acceptance criteria, one per line (→ q-criteria).
+    /// Models often emit a JSON array here despite the string example
+    /// in the prompt — accept both shapes.
+    #[serde(default, deserialize_with = "de_string_or_lines")]
     pub criteria: Option<String>,
     /// Constraints (→ q-constraints).
+    #[serde(default, deserialize_with = "de_string_or_lines")]
     pub constraints: Option<String>,
     /// Explicit non-goals (→ q-nongoals).
+    #[serde(default, deserialize_with = "de_string_or_lines")]
     pub non_goals: Option<String>,
     /// Design need: full / lightweight / skipped (→ q-design).
     pub design_need: Option<String>,
     /// The human's case for creating the ticket with missing detail;
     /// the PM decides via `evaluate_skip` (→ q-skip).
     pub skip_case: Option<String>,
+}
+
+/// Accept either a single string or an array of strings (joined by
+/// newlines) for a PmReply text field — free models vary which shape
+/// they emit, and one mismatched field must not fail the whole reply.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StringOrLines {
+    One(String),
+    Many(Vec<String>),
+}
+
+fn de_string_or_lines<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<StringOrLines>::deserialize(deserializer)?.map(|v| match v {
+        StringOrLines::One(s) => s,
+        StringOrLines::Many(v) => v.join("\n"),
+    }))
 }
 
 /// System prompt for the host-side PM converse call. Carries the
@@ -544,6 +569,17 @@ mod tests {
         assert_eq!(prose.constraints.as_deref(), Some("none"));
         assert!(parse_reply("no json here").is_none());
         assert!(parse_reply("").is_none());
+        // Observed live shape: criteria as a JSON array (not the
+        // string example in the prompt) — must still parse + file.
+        let arr = parse_reply(
+            r#"{"text":"VERIFY2: add dark mode toggle","criteria":["Toggle switches theme instantly","Choice persists after restart","No flash on load"],"constraints":"CSS-only change"}"#,
+        )
+        .expect("array-shaped criteria must parse");
+        assert_eq!(
+            arr.criteria.as_deref(),
+            Some("Toggle switches theme instantly\nChoice persists after restart\nNo flash on load")
+        );
+        assert_eq!(arr.constraints.as_deref(), Some("CSS-only change"));
     }
 
     #[test]
