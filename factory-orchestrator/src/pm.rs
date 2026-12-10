@@ -401,6 +401,23 @@ pub fn draft_state_summary(ticket: &Ticket) -> String {
     s
 }
 
+/// Ticket title derived from the opening chat message: first line,
+/// trimmed, ≤80 chars, cut at a word boundary when truncated.
+pub fn title_from_message(message: &str) -> String {
+    let first = message.lines().next().unwrap_or("").trim();
+    if first.is_empty() {
+        return "Untitled ticket".into();
+    }
+    if first.chars().count() <= 80 {
+        return first.to_string();
+    }
+    let cut: String = first.chars().take(80).collect();
+    match cut.rfind(' ') {
+        Some(i) if i >= 40 => format!("{}…", cut[..i].trim_end()),
+        _ => format!("{cut}…"),
+    }
+}
+
 /// Extract a `PmReply` from raw model output: the model is instructed
 /// to emit a bare JSON object, but tolerate code fences / surrounding
 /// prose by taking the outermost {...} span.
@@ -612,6 +629,23 @@ mod tests {
         apply_reply(&mut t, &reply);
         let recorded = t.override_skip.expect("PM-approved skip recorded");
         assert!(recorded.contains("PM-approved skip"), "{recorded}");
+    }
+
+    #[test]
+    fn title_derived_from_opening_message() {
+        assert_eq!(title_from_message("Fix the login bug"), "Fix the login bug");
+        assert_eq!(title_from_message("   \nsecond line"), "Untitled ticket");
+        assert_eq!(title_from_message("First line here\nrest of the message"), "First line here");
+        // Long single line: truncated at a word boundary, never mid-word.
+        let long = "VERIFY2: add a dark mode toggle to the settings page so users can switch themes whenever they like";
+        assert!(long.chars().count() > 80, "test fixture must exceed the cap");
+        let t = title_from_message(long);
+        assert!(t.chars().count() <= 81, "bounded: {t}");
+        assert!(t.ends_with('…'), "truncation marked: {t}");
+        let stem = &t[..t.len() - "…".len()];
+        assert!(long.starts_with(stem), "prefix of source: {t}");
+        assert_eq!(long[stem.len()..].chars().next(), Some(' '), "cut at word boundary: {t}");
+        assert!(!t.contains("  "), "no double spaces: {t}");
     }
 
     #[test]

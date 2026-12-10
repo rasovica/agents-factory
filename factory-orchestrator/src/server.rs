@@ -2754,10 +2754,10 @@ async fn ui_pm_chat_message(
         let data = pm_chat_data(&state, None, Some("That project no longer exists — pick one and try again.".into())).await;
         return Ok(Html(templates::pm_chat_main(&data)));
     }
-    // Title from the first line (≤80 chars); description = full message.
-    // The human never fills structured fields — the PM derives them.
-    let title: String = message.lines().next().unwrap_or("").trim().chars().take(80).collect();
-    let title = if title.is_empty() { "Untitled ticket".to_string() } else { title };
+    // Title from the opening message (word-boundary ≤80 chars);
+    // description = full message. The human never fills structured
+    // fields — the PM derives them.
+    let title = pm::title_from_message(&message);
     let mut ticket = Ticket::new(Uuid::new_v4().to_string(), title, project_id.clone(), Size::M, Priority::Normal);
     let _ = pm::apply_answer(&mut ticket, "q-description", &message);
     let mut history: Vec<state::ChatTurn> = vec![state::ChatTurn::You(message.clone())];
