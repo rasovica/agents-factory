@@ -394,10 +394,11 @@ pub fn build_app(state: AppState) -> Router {
         .route("/pm", get(pm_chat_page_ep))
         // UI form actions
         .route("/ui/tickets/create", post(ui_create_ticket))
-        // PM chat (grill-before-create): draft-grill a ticket in memory,
-        // persist only when the PM checklist is met (or the PM approves a skip).
-        .route("/ui/pm-chat/start", post(ui_pm_chat_start))
-        .route("/ui/pm-chat/{id}/answer", post(ui_pm_chat_answer))
+        // PM chat (grill-before-create): one composer — the first
+        // message opens a draft, later messages continue the grill in
+        // the same log; persist only when the PM checklist is met (or
+        // the PM approves a skip).
+        .route("/ui/pm-chat/message", post(ui_pm_chat_message))
         .route("/ui/pm-chat/{id}/create", post(ui_pm_chat_create))
         .route("/ui/pm-chat/{id}/skip", post(ui_pm_chat_skip))
         .route("/ui/pm-chat/{id}/discard", post(ui_pm_chat_discard))
@@ -2523,21 +2524,11 @@ async fn pm_chat_data_for_project(
             .find(|p| p.id == d.ticket.project_id)
             .map(|p| p.name.clone())
             .unwrap_or_else(|| d.ticket.project_id.clone());
-        let next_question = pm::frontier_questions(&d.ticket)
-            .into_iter()
-            .next()
-            .map(|q| templates::QuestionView {
-                id: q.id,
-                text: q.text,
-                recommended: q.recommended,
-                field: q.field,
-            });
         templates::PmDraftView {
             id: d.ticket.id.clone(),
             ticket: d.ticket,
             project_name,
             history: d.history,
-            next_question,
         }
     });
     templates::PmChatData { error, projects, drafts, draft, log, log_project_id, log_project_name }
@@ -2554,67 +2545,214 @@ async fn pm_chat_page_ep(
 }
 
 #[derive(Deserialize)]
-struct UiPmStartForm {
-    title: String,
-    project_id: String,
-    description: Option<String>,
-    /// Free-text hint for the PM's estimate ("customer is waiting") —
-    /// the human never picks size/priority themselves.
-    hint: Option<String>,
+struct UiPmMessageForm {
+    /// The human's free-text chat message to the PM (opening intake or
+    /// a grill reply) — no structured title/description fields.
+    message: String,
+    /// Present on the opening message: which project's log/intake.
+    project_id: Option<String>,
+    /// Present on follow-up messages: the in-flight grill draft.
+    draft_id: Option<String>,
 }
 
-async fn ui_pm_chat_start(
+/// Host-side PM converse via the router pool (LLM-generated PM
+/// replies). Returns the parsed structured reply, or `None` when no
+/// PM model is reachable/configured — callers fall back to the
+/// deterministic grill so the page never breaks. The PM is a pool
+/// role like any agent (`AgentRole::Pm` chains), keys stay host-side,
+/// and the router's outbound secret scan still guards the payload.
+async fn pm_converse_llm(
+    state: &AppState,
+    ticket: &Ticket,
+    history: &[state::ChatTurn],
+) -> Option<pm::PmReply> {
+    let projects = state.store.list_projects().unwrap_or_default();
+    let project_name = projects
+        .iter()
+        .find(|p| p.id == ticket.project_id)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| ticket.project_id.clone());
+    let context: Vec<Ticket> = state
+        .store
+        .list_tickets()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.project_id == ticket.project_id && t.stage != Stage::Done)
+        .collect();
+    let system = format!(
+        "{}\n\n{}",
+        pm::converse_system_prompt(&project_name, &context),
+        pm::draft_state_summary(ticket)
+    );
+    let mut messages = vec![serde_json::json!({"role": "system", "content": system})];
+    for turn in history.iter().rev().take(20).rev() {
+        let (role, content) = match turn {
+            state::ChatTurn::Pm(t) => ("assistant", t.as_str()),
+            state::ChatTurn::You(t) => ("user", t.as_str()),
+        };
+        messages.push(serde_json::json!({"role": role, "content": content}));
+    }
+    let token = RunTokenInfo {
+        run_id: format!("pm-{}", ticket.id),
+        role: AgentRole::Pm,
+        ticket_id: ticket.id.clone(),
+        capabilities: vec!["chat".into()],
+    };
+    let body = serde_json::json!({
+        "messages": messages,
+        "max_tokens": 800,
+        "temperature": 0.4,
+    });
+    let before = state.router.ledger.all().len();
+    let resp = state.router.chat_completions(&token, ticket.size.clone(), body).await.ok()?;
+    persist_new_usage(state, before);
+    let content = resp
+        .get("choices")?
+        .as_array()?
+        .first()?
+        .get("message")?
+        .get("content")?
+        .as_str()?;
+    pm::parse_reply(content)
+}
+
+/// Deterministic PM bubble when no LLM reply is available: the next
+/// frontier question, or a checklist-met confirmation. Returns the
+/// bubble text plus the frontier question id it came from (for the
+/// permanent log's question tag), if any.
+fn pm_fallback_bubble(ticket: &Ticket) -> (String, Option<String>) {
+    if ticket.can_handoff() {
+        return (
+            "That's everything I need — the PM checklist is met and the ticket is ready to create (button above). Or keep chatting if you want changes.".into(),
+            None,
+        );
+    }
+    match pm::frontier_questions(ticket).into_iter().next() {
+        Some(q) => (q.text, Some(q.id)),
+        None => ("Tell me a bit more about what should change.".into(), None),
+    }
+}
+
+/// The one PM-chat composer endpoint. With a `draft_id` the message
+/// continues the in-flight grill; without one it opens a new intake:
+/// the PM derives the ticket title (first line, ≤80 chars) and
+/// description (full message) from the opening text, estimates
+/// size/priority itself, then replies — LLM-generated via the router
+/// pool when a PM model is configured, deterministic frontier
+/// question otherwise. Every rendered bubble is appended to the
+/// project's permanent pm_log exactly once.
+async fn ui_pm_chat_message(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<UiPmStartForm>,
+    Form(form): Form<UiPmMessageForm>,
 ) -> Result<Html<String>, ApiError> {
     require_human(&state, &headers)?;
-    let title = form.title.trim().to_string();
-    let project_id = form.project_id.trim().to_string();
-    if title.is_empty() || project_id.is_empty() {
-        let data = pm_chat_data(&state, None, Some("Title and project are required.".into())).await;
+    let message = form.message.trim().to_string();
+    let draft_id = form
+        .draft_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // ── mid-grill: a reply through the same composer ──
+    if let Some(id) = draft_id {
+        if message.is_empty() {
+            let data = pm_chat_data(&state, Some(&id), Some("Write a message first — the PM is listening.".into())).await;
+            return Ok(Html(templates::pm_chat_main(&data)));
+        }
+        // Snapshot the draft and drop the lock for the LLM call.
+        let snapshot = {
+            let drafts = state.pm_drafts.lock().await;
+            drafts.get(&id).cloned()
+        };
+        let Some(mut draft) = snapshot else {
+            let data = pm_chat_data(&state, None, Some("This grill draft no longer exists (the factory may have restarted) — start again.".into())).await;
+            return Ok(Html(templates::pm_chat_main(&data)));
+        };
+        let project_id = draft.ticket.project_id.clone();
+        draft.history.push(state::ChatTurn::You(message.clone()));
+        append_pm_turn(&state, &project_id, "You", PmLogKind::Message, message.clone(), None, None);
+        let reply = pm_converse_llm(&state, &draft.ticket, &draft.history).await;
+        let (bubble, bubble_qid) = match &reply {
+            Some(r) => {
+                let _ = pm::apply_reply(&mut draft.ticket, r);
+                match r.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                    Some(t) => (t.to_string(), None),
+                    None => pm_fallback_bubble(&draft.ticket),
+                }
+            }
+            None => {
+                // No model configured: file the message against the
+                // current frontier question so the deterministic grill
+                // still completes through chat — never a dead end.
+                if let Some(q) = pm::frontier_questions(&draft.ticket).into_iter().next() {
+                    let _ = pm::apply_answer(&mut draft.ticket, &q.id, &message);
+                }
+                pm_fallback_bubble(&draft.ticket)
+            }
+        };
+        pm::refresh_checklist(&mut draft.ticket);
+        draft.history.push(state::ChatTurn::Pm(bubble.clone()));
+        append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, bubble, None, bubble_qid.as_deref());
+        state.pm_drafts.lock().await.insert(id.clone(), draft);
+        let data = pm_chat_data(&state, Some(&id), None).await;
         return Ok(Html(templates::pm_chat_main(&data)));
     }
-    // The PM estimates: placeholders first, then its own call from the
-    // brief + hint + the project's existing tickets (spec §4). The
-    // human can re-triage later on the ticket page.
-    let mut ticket = Ticket::new(Uuid::new_v4().to_string(), title.clone(), project_id.clone(), Size::M, Priority::Normal);
-    let mut history: Vec<state::ChatTurn> = Vec::new();
-    // Permanent PM log: the human's opening turns are completed turns,
-    // persisted immediately (unfinished drafts stay ephemeral, but the
-    // log keeps this conversation across restarts).
-    append_pm_turn(&state, &project_id, "You", PmLogKind::Message, format!("Title: {title}"), None, None);
-    if let Some(d) = non_empty(&form.description) {
-        let _ = pm::apply_answer(&mut ticket, "q-description", &d);
-        history.push(state::ChatTurn::You(format!("Description: {d}")));
-        append_pm_turn(&state, &project_id, "You", PmLogKind::Message, format!("Description: {d}"), None, Some("q-description"));
+
+    // ── opening message: starts a new grill draft ──
+    let project_id = form.project_id.as_deref().map(str::trim).unwrap_or("").to_string();
+    if message.is_empty() || project_id.is_empty() {
+        let data = pm_chat_data(&state, None, Some("Write a message to the PM and pick a project first.".into())).await;
+        return Ok(Html(templates::pm_chat_main(&data)));
     }
-    let hint = non_empty(&form.hint).unwrap_or_default();
-    if !hint.is_empty() {
-        history.push(state::ChatTurn::You(format!("Hint for the PM: {hint}")));
-        append_pm_turn(&state, &project_id, "You", PmLogKind::Message, format!("Hint for the PM: {hint}"), None, None);
+    let projects = state.store.list_projects().unwrap_or_default();
+    if !projects.iter().any(|p| p.id == project_id) {
+        let data = pm_chat_data(&state, None, Some("That project no longer exists — pick one and try again.".into())).await;
+        return Ok(Html(templates::pm_chat_main(&data)));
     }
+    // Title from the first line (≤80 chars); description = full message.
+    // The human never fills structured fields — the PM derives them.
+    let title: String = message.lines().next().unwrap_or("").trim().chars().take(80).collect();
+    let title = if title.is_empty() { "Untitled ticket".to_string() } else { title };
+    let mut ticket = Ticket::new(Uuid::new_v4().to_string(), title, project_id.clone(), Size::M, Priority::Normal);
+    let _ = pm::apply_answer(&mut ticket, "q-description", &message);
+    let mut history: Vec<state::ChatTurn> = vec![state::ChatTurn::You(message.clone())];
+    append_pm_turn(&state, &project_id, "You", PmLogKind::Message, message.clone(), None, Some("q-description"));
+
+    // The PM estimates size/priority itself from the brief + the
+    // project's existing tickets (spec §4) — the human never picks.
     let project_tickets: Vec<Ticket> = state
         .store
         .list_tickets()
         .unwrap_or_default()
         .into_iter()
-        .filter(|t| t.project_id == ticket.project_id)
+        .filter(|t| t.project_id == project_id)
         .collect();
-    let est = pm::estimate(&ticket, &project_tickets, &hint);
+    let est = pm::estimate(&ticket, &project_tickets, "");
     ticket.size = est.size;
     ticket.priority = est.priority;
-    let estimate_text = format!(
-        "{est} You can re-triage size/priority on the ticket page any time.",
-        est = est.why
-    );
+    let estimate_text = format!("{} You can re-triage size/priority on the ticket page any time.", est.why);
     history.push(state::ChatTurn::Pm(estimate_text.clone()));
     append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, estimate_text, None, None);
     pm::refresh_checklist(&mut ticket);
-    // First frontier question fires inline into the permanent log too.
-    if let Some(q) = pm::frontier_questions(&ticket).into_iter().next() {
-        append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, q.text.clone(), None, Some(&q.id));
-    }
+
+    // First PM reply: LLM-generated when a PM model is configured,
+    // deterministic frontier question otherwise.
+    let reply = pm_converse_llm(&state, &ticket, &history).await;
+    let (bubble, bubble_qid) = match &reply {
+        Some(r) => {
+            let _ = pm::apply_reply(&mut ticket, r);
+            match r.text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                Some(t) => (t.to_string(), None),
+                None => pm_fallback_bubble(&ticket),
+            }
+        }
+        None => pm_fallback_bubble(&ticket),
+    };
+    pm::refresh_checklist(&mut ticket);
+    history.push(state::ChatTurn::Pm(bubble.clone()));
+    append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, bubble, None, bubble_qid.as_deref());
     let id = ticket.id.clone();
     state
         .pm_drafts
@@ -2622,67 +2760,6 @@ async fn ui_pm_chat_start(
         .await
         .insert(id.clone(), state::PmDraft { ticket, history });
     let data = pm_chat_data(&state, Some(&id), None).await;
-    Ok(Html(templates::pm_chat_main(&data)))
-}
-
-#[derive(Deserialize)]
-struct UiPmAnswerForm {
-    question_id: String,
-    answer: String,
-}
-
-async fn ui_pm_chat_answer(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Form(form): Form<UiPmAnswerForm>,
-) -> Result<Html<String>, ApiError> {
-    require_human(&state, &headers)?;
-    let mut error: Option<String> = None;
-    let mut missing = false;
-    // Completed exchange to log once the draft lock is released:
-    // (project_id, PM question, human answer, next PM question).
-    let mut logged: Option<(String, String, String, Option<(String, String)>)> = None;
-    {
-        let mut drafts = state.pm_drafts.lock().await;
-        match drafts.get_mut(&id) {
-            Some(draft) => {
-                let project_id = draft.ticket.project_id.clone();
-                let qtext = pm::frontier_questions(&draft.ticket)
-                    .iter()
-                    .find(|q| q.id == form.question_id)
-                    .map(|q| q.text.clone())
-                    .unwrap_or_else(|| form.question_id.clone());
-                match pm::apply_answer(&mut draft.ticket, &form.question_id, &form.answer) {
-                    Ok(()) => {
-                        let answer = form.answer.trim().to_string();
-                        draft.history.push(state::ChatTurn::Pm(qtext.clone()));
-                        draft.history.push(state::ChatTurn::You(answer.clone()));
-                        let next = pm::frontier_questions(&draft.ticket)
-                            .into_iter()
-                            .next()
-                            .map(|q| (q.id, q.text));
-                        logged = Some((project_id, qtext, answer, next));
-                    }
-                    Err(e) => error = Some(e),
-                }
-            }
-            None => {
-                missing = true;
-                error = Some("This grill draft no longer exists (the factory may have restarted) — start again.".into());
-            }
-        }
-    }
-    if let Some((project_id, _qtext, answer, next)) = logged {
-        // The PM question was already logged when it fired (at start or
-        // as the previous answer's "next" turn); log the human answer
-        // and the next PM question that this answer triggers.
-        append_pm_turn(&state, &project_id, "You", PmLogKind::Message, answer, None, Some(&form.question_id));
-        if let Some((qid, qtext)) = next {
-            append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, qtext, None, Some(&qid));
-        }
-    }
-    let data = pm_chat_data(&state, if missing { None } else { Some(&id) }, error).await;
     Ok(Html(templates::pm_chat_main(&data)))
 }
 
@@ -3421,9 +3498,13 @@ mod profile_file_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// PM chat (grill-before-create): starting a grill creates only an
-    /// in-memory draft; answering the frontier questions and creating
-    /// persists a grilled ticket (DesignPending) and redirects to it.
+    /// PM chat (grill-before-create): the first chat message creates
+    /// only an in-memory draft (title/description derived by the PM
+    /// from the message — no form fields); replying through the same
+    /// composer grills it to checklist-met, and creating persists a
+    /// grilled ticket (DesignPending) and redirects to it. No LLM
+    /// account is configured in tests, so the deterministic fallback
+    /// files replies against the current frontier question.
     #[tokio::test]
     async fn pm_chat_grills_before_creating() {
         use axum::body::Body;
@@ -3465,15 +3546,17 @@ mod profile_file_tests {
             .unwrap()
             .to_string();
 
-        // Start a grill: title + rough description + a hint. No
-        // size/priority/criteria form — the PM estimates and proposes.
-        let form = format!("title=Export+button&project_id={project_id}&description=Export+button+downloads+a+CSV&hint=customer+is+waiting");
+        // Open the intake as a chat: one free-text message (plus the
+        // project picker). No title/description/hint fields — the PM
+        // derives title + description from the message and estimates
+        // size/priority itself from the brief.
+        let form = format!("message=Export+button+downloads+a+CSV.+Customer+is+waiting+on+this.&project_id={project_id}");
         let res = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/ui/pm-chat/start")
+                    .uri("/ui/pm-chat/message")
                     .header("content-type", "application/x-www-form-urlencoded")
                     .body(Body::from(form))
                     .unwrap(),
@@ -3483,41 +3566,35 @@ mod profile_file_tests {
         assert_eq!(res.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let html = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(html.contains("Send answer"), "first PM question must be asked");
-        // The PM made its own estimate from the hint, in chat — the
+        assert!(html.contains("name=\"draft_id\""), "draft reply composer must be present: {html}");
+        assert!(!html.contains("Start grilling"), "no start form — chat is the intake: {html}");
+        assert!(!html.contains("name=\"title\""), "no title field — PM derives it: {html}");
+        // The PM made its own estimate from the message, in chat — the
         // human was never asked to pick size or priority.
         assert!(html.contains("priority High"), "PM estimate bubble must name its call: {html}");
         assert!(!html.contains("name=\"size\""), "no human size picker: {html}");
         assert!(!html.contains("name=\"priority\""), "no human priority picker: {html}");
         let draft_id = html
-            .split("/ui/pm-chat/")
+            .split("name=\"draft_id\" value=\"")
             .nth(1)
-            .and_then(|s| s.split('/').next())
-            .expect("draft id in the answer form action")
+            .and_then(|s| s.split('"').next())
+            .expect("draft id in the reply composer's hidden field")
             .to_string();
         // Grill-before-create: the draft is NOT in the store yet.
         assert!(
             store.get_ticket(&draft_id).unwrap().is_none(),
             "draft must not be persisted before creation"
         );
+        // …but the opening message is already in the permanent PM log.
+        let log = store.pm_log_for_project(&project_id).unwrap();
+        assert!(
+            log.iter().any(|m| m.author == "You" && m.text.contains("waiting on this")),
+            "opening chat message must land in the permanent log: {log:?}"
+        );
 
-        // Answer the description first, then try to skip grilling with a
-        // thin case: the PM decides, and a one-word case is refused in
-        // chat — the draft stays unpersisted and grilling continues.
-        let form = "question_id=q-description&answer=Users+cannot+export+data.";
-        let res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/ui/pm-chat/{draft_id}/answer"))
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from(form))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
+        // Try to skip grilling with a thin case: the PM decides, and
+        // a one-word case is refused in chat — the draft stays
+        // unpersisted and grilling continues.
         let res = app
             .clone()
             .oneshot(
@@ -3539,29 +3616,33 @@ mod profile_file_tests {
             "PM refusal must not persist the draft"
         );
 
-        // Answer the remaining checklist frontier (criteria, constraints).
-        for (qid, answer) in [
-            (
-                "q-criteria",
-                "Export+button+downloads+a+CSV+file%0AExisting+tests+still+pass",
-            ),
-            ("q-constraints", "No+breaking+changes"),
+        // Reply through the same composer: with no LLM configured the
+        // deterministic fallback files each message against the
+        // current frontier question (criteria, then constraints) and
+        // the PM bubble asks the next one — the grill completes in chat.
+        let mut last_html = String::new();
+        for answer in [
+            "Export+button+downloads+a+CSV+file%0AExisting+tests+still+pass",
+            "No+breaking+changes",
         ] {
-            let form = format!("question_id={qid}&answer={answer}");
+            let form = format!("message={answer}&draft_id={draft_id}");
             let res = app
                 .clone()
                 .oneshot(
                     Request::builder()
                         .method("POST")
-                        .uri(format!("/ui/pm-chat/{draft_id}/answer"))
+                        .uri("/ui/pm-chat/message")
                         .header("content-type", "application/x-www-form-urlencoded")
                         .body(Body::from(form))
                         .unwrap(),
                 )
                 .await
                 .unwrap();
-            assert_eq!(res.status(), StatusCode::OK, "answer {qid}");
+            assert_eq!(res.status(), StatusCode::OK, "message reply");
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            last_html = String::from_utf8(bytes.to_vec()).unwrap();
         }
+        assert!(last_html.contains("PM checklist met"), "grill must complete in chat: {last_html}");
 
         // Create: persisted as a fully grilled ticket, redirect to it.
         let res = app
@@ -3587,18 +3668,24 @@ mod profile_file_tests {
         assert_eq!(ticket.stage, Stage::DesignPending);
         assert_eq!(ticket.acceptance_criteria.len(), 2);
         assert!(ticket.pm_checklist_met);
-        // PM-estimated triage persisted (hint \"customer is waiting\" -> High).
+        // PM-estimated triage persisted (opening message says the customer is waiting -> High).
         assert_eq!(ticket.priority, Priority::High);
         assert_eq!(ticket.size, Size::M);
-        // The grill seeded the ticket chat: hint + estimate are history.
+        // The grill seeded the ticket chat: opening message + estimate are history.
         let chat = store.chat_for_ticket(&draft_id).unwrap();
         assert!(
             chat.iter().any(|m| m.author == "PM" && m.text.contains("priority High")),
             "estimate must be in ticket chat: {chat:?}"
         );
         assert!(
-            chat.iter().any(|m| m.author == "You" && m.text.contains("customer is waiting")),
-            "human hint must be in ticket chat: {chat:?}"
+            chat.iter().any(|m| m.author == "You" && m.text.contains("waiting on this")),
+            "opening message must be in ticket chat: {chat:?}"
+        );
+        // The permanent PM log recorded the whole exchange + handoff.
+        let log = store.pm_log_for_project(&project_id).unwrap();
+        assert!(
+            log.iter().any(|m| m.kind == PmLogKind::TicketCreated && m.ticket_id.as_deref() == Some(draft_id.as_str())),
+            "TicketCreated turn must be in the permanent log: {log:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

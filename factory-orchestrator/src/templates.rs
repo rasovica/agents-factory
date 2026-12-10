@@ -433,7 +433,6 @@ pub struct PmDraftView {
     pub ticket: Ticket,
     pub project_name: String,
     pub history: Vec<crate::state::ChatTurn>,
-    pub next_question: Option<QuestionView>,
 }
 
 pub fn pm_chat_page(data: &PmChatData) -> String {
@@ -531,7 +530,7 @@ fn pm_log_html(data: &PmChatData) -> String {
 
 fn pm_start_html(data: &PmChatData) -> String {
     let mut s = String::from(
-        r##"<p>New tickets start here: the PM grills you into a testable ticket <strong>before</strong> anything is created. Give it a title and whatever you already know — the PM then asks its frontier questions with recommended answers pre-filled (edit or accept them). When its checklist is met you create the ticket, and it appears on the <a href="/">Board</a> tab.</p>"##,
+        r##"<p>New tickets start here — as a chat, not a form. Message the PM like you'd message a person: say what should change and whatever you already know. The PM estimates size and priority itself, grills you inline in this same log <strong>before</strong> anything is created, and when its checklist is met you create the ticket — it then appears on the <a href="/">Board</a> tab. Just chatting is fine too; no ticket is forced.</p>"##,
     );
     if !data.drafts.is_empty() {
         s.push_str(r##"<section aria-labelledby="pm-resume-h"><h2 id="pm-resume-h">Grills in progress</h2><ul>"##);
@@ -549,16 +548,13 @@ fn pm_start_html(data: &PmChatData) -> String {
         opts.push_str(&format!(r##"<option value="{}">{}</option>"##, esc(&p.id), esc(&p.name)));
     }
     s.push_str(&format!(
-        r##"<form hx-post="/ui/pm-chat/start" hx-target="#pm-main" hx-swap="outerHTML">
-<label for="pm-title">Title — what should change?</label>
-<input id="pm-title" name="title" type="text" required autocomplete="off">
+        r##"<form hx-post="/ui/pm-chat/message" hx-target="#pm-main" hx-swap="outerHTML">
 <label for="pm-project">Project</label>
 <select id="pm-project" name="project_id" required>{opts}</select>
-<label for="pm-description">Description — rough is fine, the PM will sharpen it (optional)</label>
-<textarea id="pm-description" name="description" rows="3"></textarea>
-<label for="pm-hint">Hint for the PM (optional)</label>
-<input id="pm-hint" name="hint" type="text" placeholder="e.g. \"this is urgent, customer is waiting\"">
-<div class="actions"><button class="primary" id="btn-pm-start" type="submit">Start grilling</button></div>
+<label for="pm-message">Message the PM…</label>
+<textarea id="pm-message" name="message" rows="3" required aria-describedby="pm-start-help"></textarea>
+<p id="pm-start-help" class="meta">No form to fill in: the PM derives the ticket title and description from your message, posts its size/priority estimate, then grills you right here in the log.</p>
+<div class="actions"><button class="primary" id="btn-pm-send" type="submit">Send</button></div>
 </form>"##,
         opts = opts,
     ));
@@ -602,22 +598,19 @@ fn pm_draft_html(d: &PmDraftView) -> String {
             }
         }
     }
-    if let Some(q) = &d.next_question {
-        s.push_str(&format!(
-            r##"<div class="bb bb-pm"><p class="bb-who">PM</p><p>{qtext}</p></div>
-<form hx-post="/ui/pm-chat/{id}/answer" hx-target="#pm-main" hx-swap="outerHTML">
-<label for="pm-answer">Your answer (recommended pre-filled — edit or accept)</label>
-<textarea id="pm-answer" name="answer" rows="3">{rec}</textarea>
-<input type="hidden" name="question_id" value="{qid}">
-<div class="actions"><button class="primary" id="btn-pm-answer" type="submit">Send answer</button></div>
-</form>"##,
-            id = d.id,
-            qid = esc(&q.id),
-            qtext = esc(&q.text),
-            rec = esc(&q.recommended),
-        ));
-    }
     s.push_str("</div>");
+    // Same composer as intake: replies carry no structured fields —
+    // the PM (LLM, or deterministic fallback) files them into the
+    // draft itself. The Create button appears when the checklist is met.
+    s.push_str(&format!(
+        r##"<form hx-post="/ui/pm-chat/message" hx-target="#pm-main" hx-swap="outerHTML">
+<input type="hidden" name="draft_id" value="{id}">
+<label for="pm-reply">Reply to the PM</label>
+<textarea id="pm-reply" name="message" rows="3" required></textarea>
+<div class="actions"><button class="primary" id="btn-pm-reply" type="submit">Send</button></div>
+</form>"##,
+        id = d.id,
+    ));
     if ready {
         s.push_str(&format!(
             r##"<div class="actions"><form hx-post="/ui/pm-chat/{id}/create" hx-target="#pm-main" hx-swap="outerHTML"><button class="primary" id="btn-pm-create" type="submit">Create ticket</button></form></div>
@@ -1429,11 +1422,16 @@ mod tests {
         assert!(CSS.contains("overflow-y:auto"), "columns must scroll internally");
         assert!(CSS.contains("position:sticky"), "column headers must stick while scrolling");
         assert!(board.contains("hx-swap=\"outerHTML\""), "board refresh must replace (outerHTML), never nest a duplicate board");
-        // PM chat start: labelled inputs; the PM explains grill-first.
+        // PM chat start: one labelled chat composer (no form fields);
+        // the PM estimates and grills inline in the permanent log.
         let pm_start = pm_chat_main(&PmChatData { projects: vec![project.clone()], ..Default::default() });
-        assert!(pm_start.contains("for=\"pm-title\""), "pm start title must be labelled");
+        assert!(pm_start.contains("for=\"pm-message\""), "pm chat composer must be labelled");
+        assert!(pm_start.contains("Message the PM"), "pm start must open as a chat");
         assert!(pm_start.contains("for=\"pm-project\""), "pm project select must be labelled");
-        assert!(pm_start.contains("Start grilling"), "pm start must hand off to the PM");
+        assert!(!pm_start.contains("Start grilling"), "no form hand-off — chat is the intake");
+        assert!(!pm_start.contains("name=\"title\""), "no title field — the PM derives it from the message");
+        assert!(!pm_start.contains("name=\"description\""), "no description field — the message is the description");
+        assert!(!pm_start.contains("name=\"hint\""), "no hint field — natural chat carries context");
         assert!(!pm_start.contains("name=\"size\""), "humans never estimate size — the PM does");
         assert!(!pm_start.contains("name=\"priority\""), "humans never pick priority — the PM does");
         assert!(!pm_start.contains("for=\"pm-criteria\""), "criteria are PM-proposed in chat, not a human form");
@@ -1443,7 +1441,7 @@ mod tests {
         assert!(all_pages.contains("Save triage"), "ticket page must let the human re-triage size/priority");
         assert!(all_pages.contains("Message this ticket"), "ticket chat composer must be present");
         assert!(pm_start.contains("before</strong> anything is created"), "pm start must explain grill-before-create");
-        // PM chat draft: summary card, chat bubbles, next question,
+        // PM chat draft: summary card, chat bubbles, reply composer,
         // ask-the-PM skip and discard affordances.
         let pm_draft = pm_chat_main(&PmChatData {
             projects: vec![project.clone()],
@@ -1455,16 +1453,12 @@ mod tests {
                     crate::state::ChatTurn::Pm("What must not change (constraints)?".into()),
                     crate::state::ChatTurn::You("Nothing critical".into()),
                 ],
-                next_question: Some(QuestionView {
-                    id: "q-nongoals".into(),
-                    text: "What is explicitly out of scope?".into(),
-                    recommended: "No unrelated refactors.".into(),
-                    field: "nongoals".into(),
-                }),
             }),
             ..Default::default()
         });
-        assert!(pm_draft.contains("Send answer"), "draft chat must ask the next PM question");
+        assert!(pm_draft.contains("for=\"pm-reply\""), "draft chat must carry the reply composer");
+        assert!(pm_draft.contains("Reply to the PM"), "composer must be labelled for the human");
+        assert!(!pm_draft.contains("Send answer"), "no per-question answer form — one chat composer");
         assert!(pm_draft.contains("Ask the PM to create it anyway"), "draft chat must let the human ask the PM for a skip");
         assert!(pm_draft.contains("the PM decides"), "skip ask must name the PM as decision-maker, never a human bypass");
         assert!(pm_draft.contains("Discard draft"), "draft chat must offer discard");

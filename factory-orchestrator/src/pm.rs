@@ -297,6 +297,128 @@ pub fn evaluate_skip(ticket: &Ticket, justification: &str) -> SkipDecision {
     }
 }
 
+/// One LLM-generated PM reply (the converse step): the chat text the
+/// human sees plus optional structured draft updates distilled from
+/// the conversation. The orchestrator applies updates through the same
+/// deterministic `apply_answer`/`evaluate_skip` paths as the form flow —
+/// checklist and finalize semantics never depend on model output shape
+/// beyond these named fields.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PmReply {
+    /// Chat bubble text for the human (question, confirmation, …).
+    pub text: Option<String>,
+    /// Testable acceptance criteria, one per line (→ q-criteria).
+    pub criteria: Option<String>,
+    /// Constraints (→ q-constraints).
+    pub constraints: Option<String>,
+    /// Explicit non-goals (→ q-nongoals).
+    pub non_goals: Option<String>,
+    /// Design need: full / lightweight / skipped (→ q-design).
+    pub design_need: Option<String>,
+    /// The human's case for creating the ticket with missing detail;
+    /// the PM decides via `evaluate_skip` (→ q-skip).
+    pub skip_case: Option<String>,
+}
+
+/// System prompt for the host-side PM converse call. Carries the
+/// project context the PM owns (existing tickets) so the human never
+/// has to supply estimation context themselves.
+pub fn converse_system_prompt(project_name: &str, context_tickets: &[Ticket]) -> String {
+    let mut ctx = String::from("Current open tickets in this project:\n");
+    if context_tickets.is_empty() {
+        ctx.push_str("- (none yet)\n");
+    } else {
+        for t in context_tickets.iter().take(15) {
+            ctx.push_str(&format!(
+                "- [{:?}] {} (size {:?}, priority {:?})\n",
+                t.stage, t.title, t.size, t.priority
+            ));
+        }
+    }
+    format!(
+        "You are the PM of the software factory project \"{project_name}\". You talk with the human \
+in chat to turn a rough idea into a testable ticket. You own estimation (size/priority are already \
+set by you — never ask the human to pick them) and the grill checklist: testable acceptance \
+criteria and constraints at minimum. Grill conversationally: acknowledge briefly, then ask ONE \
+focused question at a time. When the human answers, distil their words into the structured fields \
+below (criteria one per line, plain and testable). If the human argues the ticket is detailed \
+enough already, put their case in skip_case. If the checklist is already met, say so and invite \
+them to create the ticket — do not invent more questions.\n\
+{ctx}\n\
+Reply with ONLY a JSON object, no prose outside it:\n\
+{{\"text\": \"<what the human sees>\", \"criteria\": \"<optional, one per line>\", \
+\"constraints\": \"<optional>\", \"non_goals\": \"<optional>\", \
+\"design_need\": \"<optional: full|lightweight|skipped>\", \"skip_case\": \"<optional>\"}}\n\
+Omit fields you are not setting this turn. Keep \"text\" short and natural."
+    )
+}
+
+/// Compact state summary of the draft ticket for the PM prompt: what
+/// the checklist still needs and what is already captured.
+pub fn draft_state_summary(ticket: &Ticket) -> String {
+    let mut s = format!(
+        "Draft ticket state — title: \"{}\". Size {:?}, priority {:?}. Checklist met: {}.",
+        ticket.title, ticket.size, ticket.priority, ticket.can_handoff()
+    );
+    if ticket.acceptance_criteria.is_empty() {
+        s.push_str(" No acceptance criteria captured yet.");
+    } else {
+        s.push_str(" Criteria so far:");
+        for c in &ticket.acceptance_criteria {
+            s.push_str(&format!("\n- {c}"));
+        }
+    }
+    if ticket.constraints.trim().is_empty() {
+        s.push_str(" Constraints: none captured yet.");
+    } else {
+        s.push_str(&format!(" Constraints: {}", ticket.constraints));
+    }
+    s
+}
+
+/// Extract a `PmReply` from raw model output: the model is instructed
+/// to emit a bare JSON object, but tolerate code fences / surrounding
+/// prose by taking the outermost {...} span.
+pub fn parse_reply(content: &str) -> Option<PmReply> {
+    let start = content.find('{')?;
+    let end = content.rfind('}')?;
+    if start >= end {
+        return None;
+    }
+    serde_json::from_str::<PmReply>(&content[start..=end]).ok()
+}
+
+/// Apply structured updates from a PM reply to the draft ticket.
+/// Returns the question ids that were applied (for log tagging).
+pub fn apply_reply(ticket: &mut Ticket, reply: &PmReply) -> Vec<&'static str> {
+    let mut applied = Vec::new();
+    for (qid, val) in [
+        ("q-criteria", &reply.criteria),
+        ("q-constraints", &reply.constraints),
+        ("q-nongoals", &reply.non_goals),
+        ("q-design", &reply.design_need),
+    ] {
+        if let Some(v) = val {
+            if !v.trim().is_empty() {
+                let _ = apply_answer(ticket, qid, v);
+                applied.push(qid);
+            }
+        }
+    }
+    if let Some(case) = &reply.skip_case {
+        let case = case.trim();
+        if !case.is_empty() {
+            let decision = evaluate_skip(ticket, case);
+            if decision.approved {
+                ticket.override_skip = Some(decision.recorded(case));
+            }
+            applied.push("q-skip");
+        }
+    }
+    refresh_checklist(ticket);
+    applied
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,5 +531,64 @@ mod tests {
         apply_answer(&mut t, "q-criteria", "ok").unwrap();
         apply_answer(&mut t, "q-constraints", "none").unwrap();
         assert!(!t.can_handoff());
+    }
+
+    #[test]
+    fn parse_reply_tolerates_fences_and_prose() {
+        let bare = parse_reply(r#"{"text":"hi?","criteria":"A\nB"}"#).unwrap();
+        assert_eq!(bare.text.as_deref(), Some("hi?"));
+        assert_eq!(bare.criteria.as_deref(), Some("A\nB"));
+        let fenced = parse_reply("```json\n{\"text\":\"yo\"}\n```").unwrap();
+        assert_eq!(fenced.text.as_deref(), Some("yo"));
+        let prose = parse_reply("Sure! {\"text\":\"ok\",\"constraints\":\"none\"} done.").unwrap();
+        assert_eq!(prose.constraints.as_deref(), Some("none"));
+        assert!(parse_reply("no json here").is_none());
+        assert!(parse_reply("").is_none());
+    }
+
+    #[test]
+    fn apply_reply_fills_checklist_through_deterministic_paths() {
+        let mut t = draft();
+        apply_answer(&mut t, "q-description", "Users cannot export data.").unwrap();
+        let reply = PmReply {
+            text: Some("Got it.".into()),
+            criteria: Some("Export button downloads a CSV\nExisting tests still pass".into()),
+            constraints: Some("No breaking changes".into()),
+            ..Default::default()
+        };
+        let applied = apply_reply(&mut t, &reply);
+        assert!(applied.contains(&"q-criteria") && applied.contains(&"q-constraints"), "{applied:?}");
+        assert_eq!(t.acceptance_criteria.len(), 2);
+        assert!(t.can_handoff() && t.pm_checklist_met);
+    }
+
+    #[test]
+    fn apply_reply_skip_case_goes_through_pm_decision() {
+        let mut t = draft();
+        apply_answer(&mut t, "q-description", "Users cannot export data.").unwrap();
+        // Thin case: PM refuses, nothing recorded.
+        let thin = PmReply { skip_case: Some("trivial".into()), ..Default::default() };
+        apply_reply(&mut t, &thin);
+        assert!(t.override_skip.is_none());
+        // Substantive case: approved and recorded with waived items.
+        let case = "One-line CSS fix; I will write the criteria on the PR before Dev starts.";
+        let reply = PmReply { skip_case: Some(case.into()), ..Default::default() };
+        apply_reply(&mut t, &reply);
+        let recorded = t.override_skip.expect("PM-approved skip recorded");
+        assert!(recorded.contains("PM-approved skip"), "{recorded}");
+    }
+
+    #[test]
+    fn converse_prompt_carries_project_context() {
+        let mut other = draft();
+        other.id = "t-9".into();
+        other.title = "Fix login redirect loop".into();
+        other.priority = Priority::High;
+        let prompt = converse_system_prompt("agent-factory", &[other]);
+        assert!(prompt.contains("agent-factory"), "project named: {prompt}");
+        assert!(prompt.contains("Fix login redirect loop"), "PM sees project tickets: {prompt}");
+        assert!(prompt.contains("ONLY a JSON object"), "JSON contract stated: {prompt}");
+        let summary = draft_state_summary(&draft());
+        assert!(summary.contains("Checklist met: false"), "draft state summarised: {summary}");
     }
 }

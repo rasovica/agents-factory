@@ -383,7 +383,9 @@ pub fn build_router(store: &Store, keys_path: &std::path::Path) -> (Arc<Pool>, A
     }
     // Default chains: every account (in id order) with its first model,
     // for every role+size tier. Humans tune chains on the Router page.
-    for role in [AgentRole::Designer, AgentRole::Dev, AgentRole::Qa] {
+    // Pm is host-side (no container) but routes through the same pool —
+    // the PM-chat converse calls land here.
+    for role in [AgentRole::Pm, AgentRole::Designer, AgentRole::Dev, AgentRole::Qa] {
         for size in [factory_domain::Size::S, factory_domain::Size::M, factory_domain::Size::L] {
             let chain: Vec<(String, String)> = accounts
                 .iter()
