@@ -111,6 +111,7 @@ dialog h2{margin-top:0}
 .topbar-form label{color:#fff;margin:0}
 .topbar-form select{width:auto;max-width:14rem;background:#fff;color:var(--ink)}
 .pm-shell{display:flex;flex-direction:column;flex:1;min-height:0;gap:.5rem}
+body:has(.pm-shell){height:100vh;overflow:hidden}
 .chat-scroll{flex:1;min-height:0;overflow-y:auto;padding:.25rem .25rem 1rem}
 .chat-scroll>.chat{margin:.5rem auto}
 .chat.tight{max-height:55vh;overflow-y:auto;padding-right:.25rem}
@@ -1545,6 +1546,7 @@ mod tests {
         assert!(all_full.contains("action=\"/ui/project\""), "topbar picker must post to the project switch");
         assert!(pm_start.contains("name=\"image\""), "pm composer must offer image attach");
         assert!(CSS.contains(".chat-scroll"), "pm chat must scroll internally, not the page");
+        assert!(CSS.contains("body:has(.pm-shell)"), "pm page must pin body height so the chat region, not the page, scrolls");
         assert!(PAGE_JS.contains("chat-input"), "chat composers must send on Enter");
         assert!(!pm_start.contains("Start grilling"), "no form hand-off — chat is the intake");
         assert!(!pm_start.contains("name=\"title\""), "no title field — the PM derives it from the message");
