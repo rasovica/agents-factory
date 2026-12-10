@@ -2604,16 +2604,46 @@ async fn pm_converse_llm(
         "temperature": 0.4,
     });
     let before = state.router.ledger.all().len();
-    let resp = state.router.chat_completions(&token, ticket.size.clone(), body).await.ok()?;
+    let resp = match state.router.chat_completions(&token, ticket.size.clone(), body).await {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("[pm] converse unavailable ({e:?}); using deterministic grill");
+            return None;
+        }
+    };
     persist_new_usage(state, before);
-    let content = resp
-        .get("choices")?
-        .as_array()?
-        .first()?
-        .get("message")?
-        .get("content")?
-        .as_str()?;
-    pm::parse_reply(content)
+    let content = match resp
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+    {
+        Some(s) => s.to_string(),
+        None => {
+            eprintln!(
+                "[pm] converse: no message content in provider response: {}",
+                resp.to_string().chars().take(300).collect::<String>()
+            );
+            return None;
+        }
+    };
+    match pm::parse_reply(&content) {
+        Some(r) => Some(r),
+        None => {
+            // The model replied in prose despite the JSON instruction —
+            // show its words as the PM bubble rather than discarding a
+            // real LLM reply (no structured updates this turn).
+            eprintln!("[pm] converse: reply was not structured JSON; showing raw text");
+            let text = content.trim().to_string();
+            if text.is_empty() {
+                None
+            } else {
+                Some(pm::PmReply { text: Some(text), ..Default::default() })
+            }
+        }
+    }
 }
 
 /// Deterministic PM bubble when no LLM reply is available: the next
