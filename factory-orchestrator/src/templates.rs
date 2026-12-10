@@ -110,8 +110,13 @@ dialog h2{margin-top:0}
 .topbar-form{display:flex;align-items:center;gap:.5rem;margin-left:auto}
 .topbar-form label{color:#fff;margin:0}
 .topbar-form select{width:auto;max-width:14rem;background:#fff;color:var(--ink)}
-.pm-shell{display:flex;flex-direction:column;flex:1;min-height:0;gap:.5rem}
+.pm-shell{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0;gap:.5rem}
 body:has(.pm-shell){height:100vh;overflow:hidden}
+.pm-layout{display:flex;gap:1rem;flex:1;min-height:0;align-items:stretch}
+.pm-side{width:16rem;flex:none;overflow-y:auto;min-height:0;border-right:2px solid var(--line);padding-right:1rem}
+.pm-side ul{list-style:none;margin:0;padding:0}
+.pm-side li{margin:.5rem 0}
+@media (max-width:56rem){.pm-layout{flex-direction:column}.pm-side{width:100%;border-right:none;border-bottom:2px solid var(--line);max-height:30vh;padding:0 0 .5rem}}
 .chat-scroll{flex:1;min-height:0;overflow-y:auto;padding:.25rem .25rem 1rem}
 .chat-scroll>.chat{margin:.5rem auto}
 .chat.tight{max-height:55vh;overflow-y:auto;padding-right:.25rem}
@@ -494,6 +499,8 @@ pub struct PmChatData {
     pub log_project_name: String,
     /// Completed turns of the permanent per-project PM log, oldest first.
     pub log: Vec<PmLogMessage>,
+    /// Created tickets of the log's project (sidebar), newest first.
+    pub tickets: Vec<Ticket>,
 }
 
 #[derive(Clone, Debug)]
@@ -536,9 +543,42 @@ pub fn pm_chat_main(data: &PmChatData) -> String {
         ),
     };
     format!(
-        r##"<div id="pm-main" class="pm-shell"><h1>PM chat</h1>{banner}{top}<div class="chat-scroll" tabindex="0" role="log" aria-label="{scroll_label}">{bubbles}</div>{bottom}</div>"##,
+        r##"<div id="pm-main" class="pm-layout"><aside class="pm-side" aria-labelledby="pm-side-h">{side}</aside><div class="pm-shell"><h1>PM chat</h1>{banner}{top}<div class="chat-scroll" tabindex="0" role="log" aria-label="{scroll_label}">{bubbles}</div>{bottom}</div></div>"##,
+        side = pm_sidebar(data),
         scroll_label = scroll_label,
     )
+}
+
+/// Left rail (ChatGPT-style): the current project's created tickets,
+/// newest first, each linking to its ticket page; plus any in-flight
+/// grill drafts to resume. Project-scoped via the topbar selection.
+fn pm_sidebar(data: &PmChatData) -> String {
+    let mut s = format!(
+        r##"<h2 id="pm-side-h">Tickets <span class="chip">{}</span></h2>"##,
+        data.tickets.len()
+    );
+    if data.tickets.is_empty() {
+        s.push_str(r##"<p class="meta">No tickets in this project yet — tickets you create with the PM appear here.</p>"##);
+    } else {
+        s.push_str("<ul>");
+        for t in &data.tickets {
+            s.push_str(&format!(
+                r##"<li><a href="/tickets/{id}">{title}</a> {chip}</li>"##,
+                id = esc(&t.id),
+                title = esc(&t.title),
+                chip = stage_chip(&t.stage),
+            ));
+        }
+        s.push_str("</ul>");
+    }
+    if !data.drafts.is_empty() {
+        s.push_str(r##"<h3>Grills in progress</h3><ul>"##);
+        for (id, title) in &data.drafts {
+            s.push_str(&format!(r##"<li><a href="/pm?draft={id}">{}</a></li>"##, esc(title)));
+        }
+        s.push_str("</ul>");
+    }
+    s
 }
 
 /// The permanent per-project PM conversation bubbles (human turns, PM
@@ -607,13 +647,7 @@ fn pm_start_intro(data: &PmChatData) -> String {
     let mut s = String::from(
         r##"<p>New tickets start here — as a chat, not a form. Message the PM like you'd message a person: say what should change and whatever you already know. The PM estimates size and priority itself, grills you inline in this same log <strong>before</strong> anything is created, and when its checklist is met you create the ticket — it then appears on the <a href="/">Board</a> tab. Just chatting is fine too; no ticket is forced.</p>"##,
     );
-    if !data.drafts.is_empty() {
-        s.push_str(r##"<section aria-labelledby="pm-resume-h"><h2 id="pm-resume-h">Grills in progress</h2><ul>"##);
-        for (id, title) in &data.drafts {
-            s.push_str(&format!(r##"<li><a href="/pm?draft={id}">{}</a></li>"##, esc(title)));
-        }
-        s.push_str("</ul></section>");
-    }
+    // (In-flight grills now live in the sidebar rail — pm_sidebar.)
     if data.projects.is_empty() {
         s.push_str(r##"<p>Tickets belong to a project. <a href="/projects">Add a project first</a> — pointing the factory at a git clone also sets up its agent team (Designer, Dev, QA, DevOps, HR; the PM is built in) and loads its <code>.factory/profile.toml</code> if it has one.</p>"##);
     }
@@ -1589,6 +1623,18 @@ mod tests {
         assert!(pm_draft.contains("the PM decides"), "skip ask must name the PM as decision-maker, never a human bypass");
         assert!(pm_draft.contains("Discard draft"), "draft chat must offer discard");
         assert!(pm_draft.contains("Grilling conversation"), "draft chat log must be labelled");
+        // Sidebar rail: the project's created tickets + in-flight grills.
+        let ft = fixture_ticket();
+        let pm_side = pm_chat_main(&PmChatData {
+            projects: vec![project.clone()],
+            tickets: vec![ft.clone()],
+            drafts: vec![("draft-9".into(), "Halfway grill".into())],
+            ..Default::default()
+        });
+        assert!(pm_side.contains("pm-side"), "pm chat must carry the ticket sidebar");
+        assert!(pm_side.contains(&format!("href=\"/tickets/{}\"", ft.id)), "sidebar must link created tickets");
+        assert!(pm_side.contains("Grills in progress"), "sidebar must list in-flight grills");
+        assert!(pm_side.contains("/pm?draft=draft-9"), "sidebar grill must resume the draft");
 
         // Board CSS: exactly five columns in a row — never auto-fit wrapping
         // (Done used to wrap underneath on narrower viewports).

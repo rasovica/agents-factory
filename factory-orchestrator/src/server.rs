@@ -2671,7 +2671,23 @@ async fn pm_chat_data_for_project(
             history: d.history,
         }
     });
-    templates::PmChatData { error, projects, drafts, draft, log, log_project_id, log_project_name }
+    // Sidebar: the log project's created tickets, newest first.
+    let tickets = match &log_project_id {
+        Some(pid) => {
+            let mut ts: Vec<Ticket> = state
+                .store
+                .list_tickets()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| &t.project_id == pid)
+                .collect();
+            ts.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            ts.truncate(100);
+            ts
+        }
+        None => Vec::new(),
+    };
+    templates::PmChatData { error, projects, drafts, draft, log, log_project_id, log_project_name, tickets }
 }
 
 async fn pm_chat_page_ep(
