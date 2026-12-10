@@ -400,6 +400,11 @@ pub struct PmLogMessage {
     pub ticket_id: Option<String>,
     /// Frontier question this turn asks/answers (e.g. "q-criteria").
     pub question_id: Option<String>,
+    /// Attached image file id (under the project's PM chat-images dir).
+    #[serde(default)]
+    pub image_id: Option<String>,
+    #[serde(default)]
+    pub image_mime: Option<String>,
     pub timestamp: DateTime<Utc>,
 }
 

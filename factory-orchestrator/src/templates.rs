@@ -48,6 +48,7 @@ h2{font-size:1.25rem;margin:1.5rem 0 .75rem}
 h3{font-size:1rem;margin:.75rem 0 .25rem}
 a{color:var(--link)}
 a:focus-visible,button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+[tabindex]:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
 button{font:inherit;min-height:2.5rem;padding:.5rem 1rem;border:2px solid var(--ink);border-radius:.375rem;background:#fff;color:var(--ink);cursor:pointer}
 button:hover{background:var(--bg)}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
@@ -100,12 +101,27 @@ dialog::backdrop{background:rgba(17,24,39,.55)}
 .triage-row{display:flex;flex-wrap:wrap;gap:.5rem;align-items:end;margin:.5rem 0 1rem}
 .triage-row label{margin:0}
 .bb{border:2px solid var(--line);border-radius:.5rem;padding:.75rem 1rem;background:#fff}
-.bb-pm{background:#eef1f5;align-self:flex-start;width:100%}
-.bb-you{border-color:var(--accent);align-self:flex-end;width:fit-content;max-width:90%}
+.bb-pm{border:none;background:transparent;align-self:flex-start;width:100%;padding-left:.25rem;padding-right:.25rem}
+.bb-you{border-color:var(--accent);background:#eaf1fe;align-self:flex-end;width:fit-content;max-width:90%}
 .bb-who{font-weight:700;font-size:.85rem;margin:0 0 .25rem}
 .bb p{margin:.25rem 0}
 a.btn-primary{display:inline-flex;align-items:center;background:var(--accent);border:2px solid var(--accent);color:#fff;text-decoration:none;font-weight:600;min-height:2.5rem;padding:.5rem 1rem;border-radius:.375rem}
 dialog h2{margin-top:0}
+.topbar-form{display:flex;align-items:center;gap:.5rem;margin-left:auto}
+.topbar-form label{color:#fff;margin:0}
+.topbar-form select{width:auto;max-width:14rem;background:#fff;color:var(--ink)}
+.pm-shell{display:flex;flex-direction:column;flex:1;min-height:0;gap:.5rem}
+.chat-scroll{flex:1;min-height:0;overflow-y:auto;padding:.25rem .25rem 1rem}
+.chat-scroll>.chat{margin:.5rem auto}
+.chat.tight{max-height:55vh;overflow-y:auto;padding-right:.25rem}
+.composer{border:2px solid var(--line);border-radius:.75rem;padding:.75rem;background:#fff;max-width:48rem;width:100%;margin:0 auto}
+.composer:focus-within{outline:3px solid var(--focus);outline-offset:2px}
+.composer textarea{border:none;max-width:none;width:100%;resize:vertical;min-height:3.5rem;padding:0}
+.composer textarea:focus-visible{outline:none}
+.composer-row{display:flex;gap:.75rem;align-items:center;flex-wrap:wrap;margin-top:.5rem}
+.composer-row label{margin:0}
+.composer-row input[type=file]{width:auto;max-width:16rem;border:none;padding:0}
+.composer .meta{margin:.5rem 0 0}
 @media (max-width:40rem){main{padding:.75rem}}
 "##;
 
@@ -142,6 +158,25 @@ pub const PAGE_JS: &str = r##"
   }catch(e){}
   // Ticket intake lives on the PM chat page now (grill-before-create);
   // the board toolbar links there — no dialog wiring on this page.
+  // Chat composers: Enter sends, Shift+Enter inserts a newline (the
+  // visible Send button stays — Enter is a shortcut, never the only way).
+  document.addEventListener('keydown',function(e){
+    if(e.key!=='Enter'||e.shiftKey) return;
+    var t=e.target;
+    if(t&&t.classList&&t.classList.contains('chat-input')){
+      var f=t.closest? t.closest('form') : null;
+      if(f){ e.preventDefault(); f.requestSubmit(); }
+    }
+  });
+  // Keep the conversation pinned to its latest message on load and
+  // after HTMX swaps (the page itself never scrolls; the chat region
+  // does). Focus restore on settle already avoids stealing focus.
+  function pinChats(){
+    document.querySelectorAll('.chat-scroll').forEach(function(el){ el.scrollTop=el.scrollHeight; });
+  }
+  document.addEventListener('DOMContentLoaded',pinChats);
+  document.addEventListener('htmx:afterSwap',function(){ setTimeout(pinChats,0); });
+  pinChats();
 })();
 "##;
 
@@ -150,7 +185,37 @@ fn nav_link(href: &str, label: &str, current: &str) -> String {
     format!(r##"<a href="{href}"{cur}>{label}</a>"##)
 }
 
-pub fn page(title: &str, current: &str, body: &str) -> String {
+/// Global shell context: the project roster + the currently selected
+/// project (cookie-backed, see `ui_set_project`). The picker lives in
+/// the topbar on every page, so the Board, PM chat, etc. all work in
+/// the context of one project — the chat itself never asks again.
+#[derive(Clone, Debug, Default)]
+pub struct ShellContext {
+    pub projects: Vec<Project>,
+    pub current_project_id: Option<String>,
+}
+
+fn project_picker(shell: &ShellContext, next: &str) -> String {
+    if shell.projects.is_empty() {
+        return String::new();
+    }
+    let mut opts = String::new();
+    for p in &shell.projects {
+        let sel = if Some(&p.id) == shell.current_project_id.as_ref() { " selected" } else { "" };
+        opts.push_str(&format!(
+            r##"<option value="{}"{sel}>{}</option>"##,
+            esc(&p.id),
+            esc(&p.name)
+        ));
+    }
+    format!(
+        r##"<form class="topbar-form" method="post" action="/ui/project"><label for="topbar-project">Project</label><select id="topbar-project" name="project">{opts}</select><input type="hidden" name="next" value="{next}"><button type="submit">Switch</button></form>"##,
+        opts = opts,
+        next = esc(next),
+    )
+}
+
+pub fn page(title: &str, current: &str, next: &str, body: &str, shell: &ShellContext) -> String {
     format!(
         r##"<!doctype html>
 <html lang="en">
@@ -169,6 +234,7 @@ pub fn page(title: &str, current: &str, body: &str) -> String {
     <nav class="primary" aria-label="Primary">
       {}{}{}{}{}
     </nav>
+    {}
   </div>
 </header>
 <main id="main" tabindex="-1">
@@ -185,6 +251,7 @@ pub fn page(title: &str, current: &str, body: &str) -> String {
         nav_link("/agents", "Agents", current),
         nav_link("/router", "Router", current),
         nav_link("/projects", "Projects", current),
+        project_picker(shell, next),
         body,
         PAGE_JS,
     )
@@ -399,13 +466,13 @@ fn getting_started(setup: &BoardSetup) -> String {
     )
 }
 
-pub fn board_page(tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>, setup: &BoardSetup) -> String {
+pub fn board_page(tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>, setup: &BoardSetup, shell: &ShellContext) -> String {
     let body = format!(
         "<div class=\"board-wrap\"><div class=\"board-toolbar\"><h1>Board</h1><a class=\"btn-primary\" href=\"/pm\">+ New ticket — talk to the PM</a></div>{setup}{board}</div>",
         setup = getting_started(setup),
         board = board_partial(tickets, infos),
     );
-    page("Board", "/", &body)
+    page("Board", "/", "/", &body, shell)
 }
 
 /// PM-chat grill-before-create (first tab): the human talks to the PM
@@ -435,8 +502,8 @@ pub struct PmDraftView {
     pub history: Vec<crate::state::ChatTurn>,
 }
 
-pub fn pm_chat_page(data: &PmChatData) -> String {
-    page("PM chat", "/pm", &pm_chat_main(data))
+pub fn pm_chat_page(data: &PmChatData, shell: &ShellContext) -> String {
+    page("PM chat", "/pm", "/pm", &pm_chat_main(data), shell)
 }
 
 pub fn pm_chat_main(data: &PmChatData) -> String {
@@ -446,26 +513,38 @@ pub fn pm_chat_main(data: &PmChatData) -> String {
         }
         _ => String::new(),
     };
-    let body = match &data.draft {
-        None => pm_start_html(data),
-        Some(d) => pm_draft_html(d),
+    // ChatGPT-shaped shell: title/summary pinned on top, the
+    // conversation in its own internal scroll region (the page never
+    // scrolls), composer pinned at the bottom. The project comes from
+    // the topbar — the composer itself is just a chat box.
+    let (top, bubbles, bottom, scroll_label) = match &data.draft {
+        None => (
+            pm_start_intro(data),
+            pm_log_bubbles(data),
+            pm_start_composer(data),
+            "Permanent PM conversation log",
+        ),
+        Some(d) => (
+            pm_draft_summary(d),
+            format!("{}{}", pm_log_bubbles(data), pm_draft_bubbles(d)),
+            pm_draft_bottom(d),
+            "Grilling conversation with the PM",
+        ),
     };
-    let log = pm_log_html(data);
-    format!(r##"<div id="pm-main"><h1>PM chat</h1>{banner}{log}{body}</div>"##)
+    format!(
+        r##"<div id="pm-main" class="pm-shell"><h1>PM chat</h1>{banner}{top}<div class="chat-scroll" tabindex="0" role="log" aria-label="{scroll_label}">{bubbles}</div>{bottom}</div>"##,
+        scroll_label = scroll_label,
+    )
 }
 
-/// The permanent per-project PM conversation: human turns, PM grill
-/// questions/answers/decisions, and ticket-created notices linking to
-/// the created ticket. Rendered above the (ephemeral) grill draft so
-/// the log is the conversation and the draft is just the current
-/// in-flight grill within it. Labelled controls + visible focus only.
-fn pm_log_html(data: &PmChatData) -> String {
-    let mut s = String::from(
-        r##"<section aria-labelledby="pm-log-h"><h2 id="pm-log-h">PM conversation log</h2>"##,
-    );
+/// The permanent per-project PM conversation bubbles (human turns, PM
+/// grill questions/answers/decisions, ticket-created notices, attached
+/// images) — rendered inside the chat scroll region. The project itself
+/// is chosen in the topbar; the log shown is that project's.
+fn pm_log_bubbles(data: &PmChatData) -> String {
     match &data.log_project_id {
         None => {
-            s.push_str(r##"<p class="meta">One permanent conversation per project — add a project below and your PM chats will be kept here, across restarts.</p>"##);
+            r##"<p class="meta">One permanent conversation per project — add a project (top bar, Projects tab) and your PM chats will be kept here, across restarts.</p>"##.to_string()
         }
         Some(pid) => {
             let name = if data.log_project_name.trim().is_empty() {
@@ -473,29 +552,14 @@ fn pm_log_html(data: &PmChatData) -> String {
             } else {
                 data.log_project_name.as_str()
             };
-            s.push_str(&format!(
-                r##"<p class="meta">Permanent conversation for <strong>{}</strong>: human turns, PM grill turns and ticket-created notices, kept across restarts. Start a new ticket below — the PM grills inline in this same log.</p>"##,
+            let mut s = format!(
+                r##"<p class="meta">Permanent conversation for <strong>{}</strong> — kept across restarts. Switch projects in the top bar.</p>"##,
                 esc(name)
-            ));
-            if !data.projects.is_empty() {
-                let mut opts = String::new();
-                for p in &data.projects {
-                    let sel = if p.id == *pid { " selected" } else { "" };
-                    opts.push_str(&format!(
-                        r##"<option value="{}"{sel}>{}</option>"##,
-                        esc(&p.id),
-                        esc(&p.name)
-                    ));
-                }
-                s.push_str(&format!(
-                    r##"<form method="get" action="/pm"><label for="pm-log-project">Project</label><select id="pm-log-project" name="project">{opts}</select><div class="actions"><button id="btn-pm-log-project" type="submit">Show project log</button></div></form>"##,
-                    opts = opts
-                ));
-            }
+            );
             if data.log.is_empty() {
-                s.push_str(r##"<p class="meta">No conversation yet for this project. Start a ticket below — its grill turns will be recorded here permanently.</p>"##);
+                s.push_str(r##"<p class="meta">No conversation yet for this project. Say hello below — the PM grills inline in this same log when you describe a change.</p>"##);
             } else {
-                s.push_str(r##"<div class="chat" role="log" aria-label="Permanent PM conversation log">"##);
+                s.push_str(r##"<div class="chat">"##);
                 for m in &data.log {
                     let cls = if m.author == "PM" { "bb bb-pm" } else { "bb bb-you" };
                     let when = m.timestamp.format("%Y-%m-%d %H:%M UTC").to_string();
@@ -511,6 +575,14 @@ fn pm_log_html(data: &PmChatData) -> String {
                             ));
                         }
                     }
+                    if let Some(image_id) = &m.image_id {
+                        extra.push_str(&format!(
+                            r##"<img src="/ui/pm-chat/images/{pid}/{iid}" alt="Image attached by {author}">"##,
+                            pid = esc(&m.project_id),
+                            iid = esc(image_id),
+                            author = esc(&m.author),
+                        ));
+                    }
                     s.push_str(&format!(
                         r##"<div class="{cls}"><p class="bb-who">{author}</p><p>{text}</p>{extra}<p class="meta">{when}</p></div>"##,
                         cls = cls,
@@ -522,13 +594,12 @@ fn pm_log_html(data: &PmChatData) -> String {
                 }
                 s.push_str("</div>");
             }
+            s
         }
     }
-    s.push_str("</section>");
-    s
 }
 
-fn pm_start_html(data: &PmChatData) -> String {
+fn pm_start_intro(data: &PmChatData) -> String {
     let mut s = String::from(
         r##"<p>New tickets start here — as a chat, not a form. Message the PM like you'd message a person: say what should change and whatever you already know. The PM estimates size and priority itself, grills you inline in this same log <strong>before</strong> anything is created, and when its checklist is met you create the ticket — it then appears on the <a href="/">Board</a> tab. Just chatting is fine too; no ticket is forced.</p>"##,
     );
@@ -541,27 +612,30 @@ fn pm_start_html(data: &PmChatData) -> String {
     }
     if data.projects.is_empty() {
         s.push_str(r##"<p>Tickets belong to a project. <a href="/projects">Add a project first</a> — pointing the factory at a git clone also sets up its agent team (Designer, Dev, QA, DevOps, HR; the PM is built in) and loads its <code>.factory/profile.toml</code> if it has one.</p>"##);
-        return s;
     }
-    let mut opts = String::new();
-    for p in &data.projects {
-        opts.push_str(&format!(r##"<option value="{}">{}</option>"##, esc(&p.id), esc(&p.name)));
-    }
-    s.push_str(&format!(
-        r##"<form hx-post="/ui/pm-chat/message" hx-target="#pm-main" hx-swap="outerHTML">
-<label for="pm-project">Project</label>
-<select id="pm-project" name="project_id" required>{opts}</select>
-<label for="pm-message">Message the PM…</label>
-<textarea id="pm-message" name="message" rows="3" required aria-describedby="pm-start-help"></textarea>
-<p id="pm-start-help" class="meta">No form to fill in: the PM derives the ticket title and description from your message, posts its size/priority estimate, then grills you right here in the log.</p>
-<div class="actions"><button class="primary" id="btn-pm-send" type="submit">Send</button></div>
-</form>"##,
-        opts = opts,
-    ));
     s
 }
 
-fn pm_draft_html(d: &PmDraftView) -> String {
+/// The opening composer (bottom-pinned): just a chat box + optional
+/// image attach. The project is the one picked in the topbar — the
+/// server resolves it from the cookie, so nothing to choose here.
+fn pm_start_composer(data: &PmChatData) -> String {
+    if data.projects.is_empty() {
+        return String::new();
+    }
+    r##"<form class="composer" hx-post="/ui/pm-chat/message" hx-target="#pm-main" hx-swap="outerHTML" enctype="multipart/form-data">
+<label for="pm-message">Message the PM…</label>
+<textarea id="pm-message" class="chat-input" name="message" rows="3" aria-describedby="pm-start-help" placeholder="Say what should change — Enter to send, Shift+Enter for a new line"></textarea>
+<div class="composer-row">
+<label for="pm-image">Attach an image (optional)</label>
+<input id="pm-image" name="image" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
+<button class="primary" id="btn-pm-send" type="submit">Send</button>
+</div>
+<p id="pm-start-help" class="meta">No form to fill in — the project is the one in the top bar. The PM derives the ticket title and description from your message, posts its size/priority estimate, then grills you right here in the log.</p>
+</form>"##.to_string()
+}
+
+fn pm_draft_summary(d: &PmDraftView) -> String {
     let t = &d.ticket;
     let mut s = format!(
         r##"<section class="card" aria-labelledby="pm-sum-h"><h2 id="pm-sum-h">{title}</h2>
@@ -580,14 +654,18 @@ fn pm_draft_html(d: &PmDraftView) -> String {
         }
         s.push_str("</ol>");
     }
-    let ready = t.can_handoff();
-    if ready {
+    if t.can_handoff() {
         s.push_str(r##"<p><span class="chip chip-done"><span aria-hidden="true">✓</span> PM checklist met — ready to create</span></p>"##);
     } else {
         s.push_str(r##"<p><span class="chip"><span aria-hidden="true">○</span> PM checklist not met yet — keep answering</span></p>"##);
     }
     s.push_str("</section>");
-    s.push_str(r##"<div class="chat" role="log" aria-label="Grilling conversation with the PM">"##);
+    s
+}
+
+fn pm_draft_bubbles(d: &PmDraftView) -> String {
+    let t = &d.ticket;
+    let mut s = String::from(r##"<div class="chat">"##);
     for turn in &d.history {
         match turn {
             crate::state::ChatTurn::Pm(text) => {
@@ -596,18 +674,42 @@ fn pm_draft_html(d: &PmDraftView) -> String {
             crate::state::ChatTurn::You(text) => {
                 s.push_str(&format!(r##"<div class="bb bb-you"><p class="bb-who">You</p><p>{}</p></div>"##, esc(text)));
             }
+            crate::state::ChatTurn::YouImage { text, image_id, .. } => {
+                let text_html = if text.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(r##"<p>{}</p>"##, esc(text))
+                };
+                s.push_str(&format!(
+                    r##"<div class="bb bb-you"><p class="bb-who">You</p>{text_html}<img src="/ui/pm-chat/images/{pid}/{iid}" alt="Image attached by You"></div>"##,
+                    text_html = text_html,
+                    pid = esc(&t.project_id),
+                    iid = esc(image_id),
+                ));
+            }
         }
     }
     s.push_str("</div>");
+    s
+}
+
+fn pm_draft_bottom(d: &PmDraftView) -> String {
+    let t = &d.ticket;
+    let ready = t.can_handoff();
+    let mut s = String::new();
     // Same composer as intake: replies carry no structured fields —
     // the PM (LLM, or deterministic fallback) files them into the
     // draft itself. The Create button appears when the checklist is met.
     s.push_str(&format!(
-        r##"<form hx-post="/ui/pm-chat/message" hx-target="#pm-main" hx-swap="outerHTML">
+        r##"<form class="composer" hx-post="/ui/pm-chat/message" hx-target="#pm-main" hx-swap="outerHTML" enctype="multipart/form-data">
 <input type="hidden" name="draft_id" value="{id}">
 <label for="pm-reply">Reply to the PM</label>
-<textarea id="pm-reply" name="message" rows="3" required></textarea>
-<div class="actions"><button class="primary" id="btn-pm-reply" type="submit">Send</button></div>
+<textarea id="pm-reply" class="chat-input" name="message" rows="3" placeholder="Answer the PM — Enter to send, Shift+Enter for a new line"></textarea>
+<div class="composer-row">
+<label for="pm-reply-image">Attach an image (optional)</label>
+<input id="pm-reply-image" name="image" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
+<button class="primary" id="btn-pm-reply" type="submit">Send</button>
+</div>
 </form>"##,
         id = d.id,
     ));
@@ -979,7 +1081,7 @@ fn chat_section(d: &TicketPageData) -> String {
     if d.chat.is_empty() {
         s.push_str(r##"<p class="meta">No messages yet — the next agent to run will read whatever you write here.</p>"##);
     } else {
-        s.push_str(r##"<div class="chat" role="log" aria-label="Ticket conversation">"##);
+        s.push_str(r##"<div class="chat tight" role="log" aria-label="Ticket conversation">"##);
         let mut rendered: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for m in &d.chat {
             if let Some(rid) = &m.run_id {
@@ -997,7 +1099,7 @@ fn chat_section(d: &TicketPageData) -> String {
     s.push_str(&format!(
         r##"<form hx-post="/ui/tickets/{tid}/chat" hx-target="#ticket-main" hx-swap="outerHTML" enctype="multipart/form-data">
 <label for="chat-text">Message this ticket</label>
-<textarea id="chat-text" name="text" rows="2" placeholder="Steer the running agent, add an example, or ask a question…"></textarea>
+<textarea id="chat-text" class="chat-input" name="text" rows="2" placeholder="Steer the running agent, add an example, or ask a question… (Enter to send, Shift+Enter for a new line)"></textarea>
 <label for="chat-image">Attach an example image (optional)</label>
 <input id="chat-image" name="image" type="file" accept="image/png,image/jpeg,image/gif,image/webp">
 <div class="actions"><button class="primary" id="btn-chat-{tid}" type="submit">Send message</button></div>
@@ -1078,11 +1180,12 @@ pub fn ticket_main(d: &TicketPageData) -> String {
     )
 }
 
-pub fn ticket_page(d: &TicketPageData) -> String {
-    page(&format!("Ticket: {}", d.ticket.title), "", &ticket_main(d))
+pub fn ticket_page(d: &TicketPageData, shell: &ShellContext) -> String {
+    let next = format!("/tickets/{}", d.ticket.id);
+    page(&format!("Ticket: {}", d.ticket.title), "", &next, &ticket_main(d), shell)
 }
 
-pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], projects: &[Project]) -> String {
+pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], projects: &[Project], shell: &ShellContext) -> String {
     let mut rows = String::new();
     for a in agents {
         let project_name = projects
@@ -1143,7 +1246,7 @@ pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], projects: &[Proj
 <thead><tr><th scope="col">Role</th><th scope="col">State</th><th scope="col">Created</th><th scope="col">Content (preview)</th></tr></thead>
 <tbody>{versions}</tbody></table></div></section>"##
     );
-    page("Agents", "/agents", &body)
+    page("Agents", "/agents", "/agents", &body, shell)
 }
 
 pub fn router_main(
@@ -1220,8 +1323,9 @@ pub fn router_page(
     by_account: &[(String, u64, u64, f64)],
     by_model: &[(String, u64, u64, f64)],
     totals: (u64, u64, f64),
+    shell: &ShellContext,
 ) -> String {
-    page("Router", "/router", &router_main(accounts, by_account, by_model, totals))
+    page("Router", "/router", "/router", &router_main(accounts, by_account, by_model, totals), shell)
 }
 
 /// First-run setup wizard (spec §7): a provider account is a hard
@@ -1259,8 +1363,8 @@ pub fn setup_main(error: Option<&str>) -> String {
     )
 }
 
-pub fn setup_page(error: Option<&str>) -> String {
-    page("Setup", "/setup", &setup_main(error))
+pub fn setup_page(error: Option<&str>, shell: &ShellContext) -> String {
+    page("Setup", "/setup", "/setup", &setup_main(error), shell)
 }
 
 /// Default team a project is expected to have (spec §5–§6): the PM is a
@@ -1349,8 +1453,8 @@ pub fn projects_main(projects: &[Project], agents: &[Agent]) -> String {
     body
 }
 
-pub fn projects_page(projects: &[Project], agents: &[Agent]) -> String {
-    page("Projects", "/projects", &projects_main(projects, agents))
+pub fn projects_page(projects: &[Project], agents: &[Agent], shell: &ShellContext) -> String {
+    page("Projects", "/projects", "/projects", &projects_main(projects, agents), shell)
 }
 
 #[cfg(test)]
@@ -1383,9 +1487,13 @@ mod tests {
         let t = fixture_ticket();
         let infos = std::collections::HashMap::new();
         let setup = BoardSetup { has_project: true, has_team: true };
+        let shell = ShellContext {
+            projects: vec![project.clone()],
+            current_project_id: Some(project.id.clone()),
+        };
         let pages = [
-            board_page(&[t.clone()], &infos, &setup),
-            pm_chat_page(&PmChatData { projects: vec![project.clone()], ..Default::default() }),
+            board_page(&[t.clone()], &infos, &setup, &shell),
+            pm_chat_page(&PmChatData { projects: vec![project.clone()], ..Default::default() }, &shell),
             ticket_page(&TicketPageData {
                 ticket: t,
                 design_summary: String::new(), design_decisions: Vec::new(),
@@ -1397,11 +1505,11 @@ mod tests {
                 blocked_reason: String::new(), qa_criteria: Vec::new(),
                 paused: false, profile_proposal: String::new(),
                 chat: Vec::new(), subagents: std::collections::HashMap::new(),
-            }),
-            agents_page(&[], &[], &[project.clone()]),
-            router_page(&[], &[], &[], (0, 0, 0.0)),
-            projects_page(&[project.clone()], &[]),
-            setup_page(None),
+            }, &shell),
+            agents_page(&[], &[], &[project.clone()], &shell),
+            router_page(&[], &[], &[], (0, 0, 0.0), &shell),
+            projects_page(&[project.clone()], &[], &shell),
+            setup_page(None, &shell),
         ];
         for html in &pages {
             assert!(html.contains("<html lang=\"en\">"), "missing lang");
@@ -1410,7 +1518,7 @@ mod tests {
             assert!(html.contains("aria-live=\"polite\""), "missing live region");
             assert!(!html.contains("onclick"), "no inline click handlers");
         }
-        let board = board_page(&[], &infos, &setup);
+        let board = board_page(&[], &infos, &setup, &shell);
         // Intake lives on the PM chat tab (grill-before-create): the
         // board toolbar links there; no dialog rides on the board.
         assert!(board.contains("href=\"/pm\""), "toolbar must link to the PM chat tab");
@@ -1427,7 +1535,17 @@ mod tests {
         let pm_start = pm_chat_main(&PmChatData { projects: vec![project.clone()], ..Default::default() });
         assert!(pm_start.contains("for=\"pm-message\""), "pm chat composer must be labelled");
         assert!(pm_start.contains("Message the PM"), "pm start must open as a chat");
-        assert!(pm_start.contains("for=\"pm-project\""), "pm project select must be labelled");
+        // Project selection is global, in the topbar — never a field
+        // next to the chat composer.
+        assert!(!pm_start.contains("name=\"project_id\""), "project must not be chosen inside the chat composer");
+        assert!(!pm_start.contains("for=\"pm-project\""), "no project picker inside the pm chat");
+        // The topbar picker lives in the full page shell, not the chat fragment.
+        let all_full = pages.join("");
+        assert!(all_full.contains("for=\"topbar-project\""), "topbar must carry the project picker");
+        assert!(all_full.contains("action=\"/ui/project\""), "topbar picker must post to the project switch");
+        assert!(pm_start.contains("name=\"image\""), "pm composer must offer image attach");
+        assert!(CSS.contains(".chat-scroll"), "pm chat must scroll internally, not the page");
+        assert!(PAGE_JS.contains("chat-input"), "chat composers must send on Enter");
         assert!(!pm_start.contains("Start grilling"), "no form hand-off — chat is the intake");
         assert!(!pm_start.contains("name=\"title\""), "no title field — the PM derives it from the message");
         assert!(!pm_start.contains("name=\"description\""), "no description field — the message is the description");
@@ -1471,11 +1589,11 @@ mod tests {
 
         // Getting-started strip appears while setup is incomplete.
         let bare = BoardSetup::default();
-        let b2 = board_page(&[], &infos, &bare);
+        let b2 = board_page(&[], &infos, &bare, &shell);
         assert!(b2.contains("Getting started"), "setup strip missing when nothing is configured");
         assert!(b2.contains("Add a project"), "setup strip must name the first step");
         // Setup wizard: the blocking first-run gate (no provider, no board).
-        let su = setup_page(None);
+        let su = setup_page(None, &shell);
         assert!(su.contains("Connect a model provider to start"), "setup wizard headline missing");
         assert!(su.contains("hx-post=\"/ui/router/accounts\""), "setup wizard must reuse the add-account form");
         assert!(su.contains("name=\"then\""), "setup form must post back to the board after adding");
@@ -1490,7 +1608,7 @@ mod tests {
         assert!(projects_main(&[project], &[]).contains("Auto — .factory/profile.toml"), "image select must default to profile auto-load");
 
         // Agents page explains the built-in PM and the empty roster.
-        let ag = agents_page(&[], &[], &[]);
+        let ag = agents_page(&[], &[], &[], &ShellContext::default());
         assert!(ag.contains("built into the orchestrator"), "agents page must explain the PM");
         assert!(ag.contains("No agents yet"), "empty roster needs guidance");
     }

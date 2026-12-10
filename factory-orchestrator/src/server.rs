@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::extract::{Form, Multipart, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
@@ -156,6 +156,79 @@ fn save_chat_image(state: &AppState, ticket_id: &str, bytes: &[u8]) -> Result<(S
     Ok((image_id, mime.to_string()))
 }
 
+// ─────────────────────── current project (topbar cookie) ───────────────────────
+// One project is selected globally (topbar picker); the Board and the
+// PM chat work inside it. The selection is a plain cookie set by
+// POST /ui/project — no session store needed for a localhost tool.
+
+const PROJECT_COOKIE: &str = "factory_project";
+
+fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    let raw = headers.get(axum::http::header::COOKIE)?.to_str().ok()?;
+    raw.split(';').find_map(|part| {
+        let (k, v) = part.trim().split_once('=')?;
+        if k.trim() == name {
+            Some(v.trim().trim_matches('"').to_string())
+        } else {
+            None
+        }
+    })
+}
+
+/// The selected project id from the cookie, when it still exists.
+fn current_project_id(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    let id = cookie_value(headers, PROJECT_COOKIE)?;
+    let projects = state.store.list_projects().unwrap_or_default();
+    projects.iter().any(|p| p.id == id).then_some(id)
+}
+
+/// Shell context for a page render: roster + selected project
+/// (cookie, else the first project so a fresh browser lands somewhere
+/// sensible and the topbar shows what is being viewed).
+fn shell_context(state: &AppState, headers: &HeaderMap) -> templates::ShellContext {
+    let projects = state.store.list_projects().unwrap_or_default();
+    let current_project_id = cookie_value(headers, PROJECT_COOKIE)
+        .filter(|id| projects.iter().any(|p| &p.id == id))
+        .or_else(|| projects.first().map(|p| p.id.clone()));
+    templates::ShellContext { projects, current_project_id }
+}
+
+fn project_cookie_header(project_id: &str) -> HeaderValue {
+    HeaderValue::from_str(&format!("{PROJECT_COOKIE}={project_id}; Path=/; Max-Age=31536000; SameSite=Lax"))
+        .unwrap_or_else(|_| HeaderValue::from_static("factory_project="))
+}
+
+/// Topbar project switch: remember the choice in a cookie, then bounce
+/// back to the page the human was on (`next`, same-origin only).
+async fn ui_set_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<UiSetProjectForm>,
+) -> Result<Response, ApiError> {
+    require_human(&state, &headers)?;
+    let projects = state.store.list_projects().unwrap_or_default();
+    if !projects.iter().any(|p| p.id == form.project) {
+        return Err(err(StatusCode::BAD_REQUEST, "unknown project"));
+    }
+    let next = form
+        .next
+        .as_deref()
+        .filter(|n| n.starts_with('/') && !n.starts_with("//"))
+        .unwrap_or("/");
+    Ok(Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header(axum::http::header::LOCATION, next)
+        .header(axum::http::header::SET_COOKIE, project_cookie_header(&form.project))
+        .body(axum::body::Body::empty())
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?)
+}
+
+#[derive(Deserialize)]
+struct UiSetProjectForm {
+    project: String,
+    next: Option<String>,
+}
+
 fn new_chat_message(
     ticket_id: &str,
     author: &str,
@@ -204,7 +277,12 @@ fn append_pm_turn(
     text: impl Into<String>,
     ticket_id: Option<&str>,
     question_id: Option<&str>,
+    image: Option<(String, String)>,
 ) {
+    let (image_id, image_mime) = match image {
+        Some((id, mime)) => (Some(id), Some(mime)),
+        None => (None, None),
+    };
     let msg = PmLogMessage {
         id: Uuid::new_v4().to_string(),
         project_id: project_id.to_string(),
@@ -213,6 +291,8 @@ fn append_pm_turn(
         text: text.into(),
         ticket_id: ticket_id.map(str::to_string),
         question_id: question_id.map(str::to_string),
+        image_id,
+        image_mime,
         timestamp: Utc::now(),
     };
     if let Err(e) = crate::pm_log::append(&state.store, &msg) {
@@ -387,6 +467,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/partials/board", get(board_partial_ep))
         .route("/tickets/{id}", get(ticket_page_ep))
         .route("/ui/tickets/{id}/images/{image_id}", get(chat_image_ep))
+        .route("/ui/pm-chat/images/{project_id}/{image_id}", get(pm_chat_image_ep))
         .route("/agents", get(agents_page_ep))
         .route("/router", get(router_page_ep))
         .route("/projects", get(projects_page_ep))
@@ -398,6 +479,7 @@ pub fn build_app(state: AppState) -> Router {
         // message opens a draft, later messages continue the grill in
         // the same log; persist only when the PM checklist is met (or
         // the PM approves a skip).
+        .route("/ui/project", post(ui_set_project))
         .route("/ui/pm-chat/message", post(ui_pm_chat_message))
         .route("/ui/pm-chat/{id}/create", post(ui_pm_chat_create))
         .route("/ui/pm-chat/{id}/skip", post(ui_pm_chat_skip))
@@ -1007,7 +1089,10 @@ async fn list_tickets(
 ) -> Result<Json<Vec<Ticket>>, ApiError> {
     require_human(&state, &headers)?;
     let mut tickets = state.store.list_tickets().map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if let Some(p) = &q.project {
+    // Explicit ?project= wins; a browser's topbar cookie scopes the
+    // list too. No cookie (CLI/tests) → unfiltered, as before.
+    let scope = q.project.clone().or_else(|| current_project_id(&state, &headers));
+    if let Some(p) = &scope {
         tickets.retain(|t| &t.project_id == p);
     }
     Ok(Json(tickets))
@@ -2285,11 +2370,15 @@ async fn ticket_page_data(state: &AppState, id: &str) -> Result<templates::Ticke
 /// First-run setup (spec §7): shown until a usable provider account
 /// exists; the gate middleware redirects board/agents/projects/ticket
 /// pages here. Once an account exists, /setup redirects to the board.
-async fn setup_page_ep(State(state): State<AppState>) -> axum::response::Response {
+async fn setup_page_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> axum::response::Response {
     if has_usable_account(&state) {
         axum::response::Redirect::to("/").into_response()
     } else {
-        Html(templates::setup_page(None)).into_response()
+        let shell = shell_context(&state, &headers);
+        Html(templates::setup_page(None, &shell)).into_response()
     }
 }
 
@@ -2298,8 +2387,12 @@ async fn board_page_ep(
     headers: HeaderMap,
 ) -> Result<Html<String>, ApiError> {
     require_human(&state, &headers)?;
+    let shell = shell_context(&state, &headers);
     let projects = state.store.list_projects().map_err(store_err)?;
-    let tickets = state.store.list_tickets().map_err(store_err)?;
+    let mut tickets = state.store.list_tickets().map_err(store_err)?;
+    if let Some(pid) = &shell.current_project_id {
+        tickets.retain(|t| &t.project_id == pid);
+    }
     let infos = card_infos(&state, &tickets).await;
     let agents = state.store.list_agents().map_err(store_err)?;
     let has_team = !projects.is_empty()
@@ -2311,7 +2404,7 @@ async fn board_page_ep(
         has_project: !projects.is_empty(),
         has_team,
     };
-    Ok(Html(templates::board_page(&tickets, &infos, &setup)))
+    Ok(Html(templates::board_page(&tickets, &infos, &setup, &shell)))
 }
 
 async fn board_partial_ep(
@@ -2319,7 +2412,11 @@ async fn board_partial_ep(
     headers: HeaderMap,
 ) -> Result<Html<String>, ApiError> {
     require_human(&state, &headers)?;
-    let tickets = state.store.list_tickets().map_err(store_err)?;
+    let shell = shell_context(&state, &headers);
+    let mut tickets = state.store.list_tickets().map_err(store_err)?;
+    if let Some(pid) = &shell.current_project_id {
+        tickets.retain(|t| &t.project_id == pid);
+    }
     let infos = card_infos(&state, &tickets).await;
     Ok(Html(templates::board_partial(&tickets, &infos)))
 }
@@ -2330,8 +2427,9 @@ async fn ticket_page_ep(
     Path(id): Path<String>,
 ) -> Result<Html<String>, ApiError> {
     require_human(&state, &headers)?;
+    let shell = shell_context(&state, &headers);
     let data = ticket_page_data(&state, &id).await?;
-    Ok(Html(templates::ticket_page(&data)))
+    Ok(Html(templates::ticket_page(&data, &shell)))
 }
 
 /// Serve a chat-attached image (browser <img> tags can't send bearer
@@ -2358,6 +2456,38 @@ async fn chat_image_ep(
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?)
 }
 
+/// Serve a PM-chat attached image (stored under the project's
+/// `pm-{project_id}` chat-images bucket; the pm_log entry is the
+/// allowlist, same pattern as ticket chat images).
+async fn pm_chat_image_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((project_id, image_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    require_human(&state, &headers)?;
+    if image_id.is_empty()
+        || image_id.contains('/')
+        || image_id.contains('\\')
+        || image_id.contains("..")
+    {
+        return Err(err(StatusCode::NOT_FOUND, "image not found"));
+    }
+    let log = crate::pm_log::log_for_project(&state.store, &project_id);
+    let mime = log
+        .iter()
+        .find(|m| m.image_id.as_deref() == Some(image_id.as_str()))
+        .and_then(|m| m.image_mime.clone())
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "image not found"))?;
+    let path = chat_images_dir(&state).join(format!("pm-{project_id}")).join(&image_id);
+    let bytes = std::fs::read(&path).map_err(|_| err(StatusCode::NOT_FOUND, "image not found"))?;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, mime)
+        .header(axum::http::header::CACHE_CONTROL, "private, max-age=31536000, immutable")
+        .body(axum::body::Body::from(bytes))
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?)
+}
+
 async fn agents_page_ep(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2366,7 +2496,8 @@ async fn agents_page_ep(
     let agents = state.store.list_agents().map_err(store_err)?;
     let prompts = state.store.list_prompts().map_err(store_err)?;
     let projects = state.store.list_projects().map_err(store_err)?;
-    Ok(Html(templates::agents_page(&agents, &prompts, &projects)))
+    let shell = shell_context(&state, &headers);
+    Ok(Html(templates::agents_page(&agents, &prompts, &projects, &shell)))
 }
 
 async fn router_page_ep(
@@ -2376,7 +2507,8 @@ async fn router_page_ep(
     require_human(&state, &headers)?;
     let accounts = state.pool.list_views();
     let (by_account, by_model, totals) = usage_aggregates(&state);
-    Ok(Html(templates::router_page(&accounts, &by_account, &by_model, totals)))
+    let shell = shell_context(&state, &headers);
+    Ok(Html(templates::router_page(&accounts, &by_account, &by_model, totals, &shell)))
 }
 
 async fn projects_page_ep(
@@ -2386,7 +2518,8 @@ async fn projects_page_ep(
     require_human(&state, &headers)?;
     let projects = state.store.list_projects().map_err(store_err)?;
     let agents = state.store.list_agents().map_err(store_err)?;
-    Ok(Html(templates::projects_page(&projects, &agents)))
+    let shell = shell_context(&state, &headers);
+    Ok(Html(templates::projects_page(&projects, &agents, &shell)))
 }
 
 // ─────────────────────── UI (HTMX form actions) ───────────────────────
@@ -2478,14 +2611,16 @@ async fn list_pm_log_ep(
 
 async fn pm_chat_data(
     state: &AppState,
+    headers: &HeaderMap,
     draft_id: Option<&str>,
     error: Option<String>,
 ) -> templates::PmChatData {
-    pm_chat_data_for_project(state, draft_id, None, error).await
+    pm_chat_data_for_project(state, headers, draft_id, None, error).await
 }
 
 async fn pm_chat_data_for_project(
     state: &AppState,
+    headers: &HeaderMap,
     draft_id: Option<&str>,
     log_project: Option<&str>,
     error: Option<String>,
@@ -2501,13 +2636,18 @@ async fn pm_chat_data_for_project(
         let mine = draft_id.and_then(|id| map.get(id).cloned());
         (list, mine)
     };
-    // Permanent per-project log: explicit ?project= pick, else the
-    // draft's project, else the first project.
+    // Permanent per-project log: the in-flight draft's project, else an
+    // explicit pick, else the topbar (cookie) project, else the first.
     let (log, log_project_id, log_project_name) = {
-        let pid = log_project
-            .filter(|id| projects.iter().any(|p| &p.id == id))
-            .map(|s| s.to_string())
-            .or_else(|| mine.as_ref().map(|d| d.ticket.project_id.clone()))
+        let pid = mine
+            .as_ref()
+            .map(|d| d.ticket.project_id.clone())
+            .or_else(|| {
+                log_project
+                    .filter(|id| projects.iter().any(|p| &p.id == id))
+                    .map(|s| s.to_string())
+            })
+            .or_else(|| current_project_id(state, headers))
             .or_else(|| projects.first().map(|p| p.id.clone()));
         match pid {
             Some(pid) => {
@@ -2538,21 +2678,43 @@ async fn pm_chat_page_ep(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<PmQuery>,
-) -> Result<Html<String>, ApiError> {
+) -> Result<(HeaderMap, Html<String>), ApiError> {
     require_human(&state, &headers)?;
-    let data = pm_chat_data_for_project(&state, q.draft.as_deref(), q.project.as_deref(), None).await;
-    Ok(Html(templates::pm_chat_page(&data)))
+    let shell = shell_context(&state, &headers);
+    // A legacy ?project= pick (bookmarks) also updates the topbar
+    // cookie so every page follows it from now on.
+    let mut out = HeaderMap::new();
+    if let Some(pid) = q.project.as_deref().filter(|id| shell.projects.iter().any(|p| &p.id == id)) {
+        out.insert(axum::http::header::SET_COOKIE, project_cookie_header(pid));
+    }
+    let data = pm_chat_data_for_project(&state, &headers, q.draft.as_deref(), q.project.as_deref(), None).await;
+    Ok((out, Html(templates::pm_chat_page(&data, &shell))))
 }
 
-#[derive(Deserialize)]
-struct UiPmMessageForm {
-    /// The human's free-text chat message to the PM (opening intake or
-    /// a grill reply) — no structured title/description fields.
-    message: String,
-    /// Present on the opening message: which project's log/intake.
-    project_id: Option<String>,
-    /// Present on follow-up messages: the in-flight grill draft.
-    draft_id: Option<String>,
+/// Save a PM-chat image into the project's PM bucket
+/// (`chat-images/pm-{project_id}/`) and return (image_id, mime).
+fn save_pm_image(state: &AppState, project_id: &str, bytes: &[u8]) -> Result<(String, String), ApiError> {
+    save_chat_image(state, &format!("pm-{project_id}"), bytes)
+}
+
+/// Copy a PM-bucket image into a ticket's chat dir (draft finalize:
+/// the grill — images included — becomes the ticket chat's opening).
+fn copy_pm_image(
+    state: &AppState,
+    project_id: &str,
+    ticket_id: &str,
+    image_id: &str,
+    _mime: &str,
+) -> Option<(String, String)> {
+    let src = chat_images_dir(state).join(format!("pm-{project_id}")).join(image_id);
+    let bytes = std::fs::read(&src).ok()?;
+    match save_chat_image(state, ticket_id, &bytes) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            eprintln!("copying PM image {image_id} into ticket {ticket_id} failed: {e:?}");
+            None
+        }
+    }
 }
 
 /// Host-side PM converse via the router pool (LLM-generated PM
@@ -2587,8 +2749,16 @@ async fn pm_converse_llm(
     let mut messages = vec![serde_json::json!({"role": "system", "content": system})];
     for turn in history.iter().rev().take(20).rev() {
         let (role, content) = match turn {
-            state::ChatTurn::Pm(t) => ("assistant", t.as_str()),
-            state::ChatTurn::You(t) => ("user", t.as_str()),
+            state::ChatTurn::Pm(t) => ("assistant", t.clone()),
+            state::ChatTurn::You(t) => ("user", t.clone()),
+            state::ChatTurn::YouImage { text, image_id, .. } => {
+                let note = if text.trim().is_empty() {
+                    format!("[image attached: {image_id}]")
+                } else {
+                    format!("{text} [image attached: {image_id}]")
+                };
+                ("user", note)
+            }
         };
         messages.push(serde_json::json!({"role": role, "content": content}));
     }
@@ -2603,8 +2773,8 @@ async fn pm_converse_llm(
         // Free-tier models are often reasoning models: they spend a
         // large share of the budget thinking before answering, so a
         // small cap truncates to finish_reason=length with null
-        // content. Give the reply real headroom.
-        "max_tokens": 6000,
+        // content. 8k output is a normal cap — give the reply room.
+        "max_tokens": 8192,
         "temperature": 0.4,
     });
     let before = state.router.ledger.all().len();
@@ -2687,12 +2857,43 @@ fn pm_fallback_bubble(ticket: &Ticket) -> (String, Option<String>) {
 async fn ui_pm_chat_message(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Form(form): Form<UiPmMessageForm>,
+    mut mp: Multipart,
 ) -> Result<Html<String>, ApiError> {
     require_human(&state, &headers)?;
-    let message = form.message.trim().to_string();
-    let draft_id = form
-        .draft_id
+    // Multipart (like the ticket chat composer): text fields plus an
+    // optional image file. The project is NOT a form field any more —
+    // the topbar cookie decides; a legacy project_id field is still
+    // honored when present.
+    let mut raw_message = String::new();
+    let mut raw_draft_id: Option<String> = None;
+    let mut form_project: Option<String> = None;
+    let mut image_bytes: Option<Vec<u8>> = None;
+    while let Some(field) = mp
+        .next_field()
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?
+    {
+        match field.name() {
+            Some("message") => raw_message = field.text().await.unwrap_or_default(),
+            Some("draft_id") => raw_draft_id = Some(field.text().await.unwrap_or_default()),
+            Some("project_id") => form_project = Some(field.text().await.unwrap_or_default()),
+            Some("image") => {
+                let has_file = field.file_name().map(|n| !n.is_empty()).unwrap_or(false);
+                if has_file {
+                    let bytes = field
+                        .bytes()
+                        .await
+                        .map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
+                    if !bytes.is_empty() {
+                        image_bytes = Some(bytes.to_vec());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let message = raw_message.trim().to_string();
+    let draft_id = raw_draft_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2700,8 +2901,8 @@ async fn ui_pm_chat_message(
 
     // ── mid-grill: a reply through the same composer ──
     if let Some(id) = draft_id {
-        if message.is_empty() {
-            let data = pm_chat_data(&state, Some(&id), Some("Write a message first — the PM is listening.".into())).await;
+        if message.is_empty() && image_bytes.is_none() {
+            let data = pm_chat_data(&state, &headers, Some(&id), Some("Write a message first — the PM is listening.".into())).await;
             return Ok(Html(templates::pm_chat_main(&data)));
         }
         // Snapshot the draft and drop the lock for the LLM call.
@@ -2710,12 +2911,32 @@ async fn ui_pm_chat_message(
             drafts.get(&id).cloned()
         };
         let Some(mut draft) = snapshot else {
-            let data = pm_chat_data(&state, None, Some("This grill draft no longer exists (the factory may have restarted) — start again.".into())).await;
+            let data = pm_chat_data(&state, &headers, None, Some("This grill draft no longer exists (the factory may have restarted) — start again.".into())).await;
             return Ok(Html(templates::pm_chat_main(&data)));
         };
         let project_id = draft.ticket.project_id.clone();
-        draft.history.push(state::ChatTurn::You(message.clone()));
-        append_pm_turn(&state, &project_id, "You", PmLogKind::Message, message.clone(), None, None);
+        // Attach the image (if any) to the project PM bucket; a bad
+        // file re-renders the chat with an explanation, draft intact.
+        let image = match image_bytes {
+            Some(b) => match save_pm_image(&state, &project_id, &b) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    let msg = e.1.get("error").and_then(|v| v.as_str()).unwrap_or("that image could not be attached").to_string();
+                    let data = pm_chat_data(&state, &headers, Some(&id), Some(msg)).await;
+                    return Ok(Html(templates::pm_chat_main(&data)));
+                }
+            },
+            None => None,
+        };
+        match &image {
+            Some((image_id, image_mime)) => draft.history.push(state::ChatTurn::YouImage {
+                text: message.clone(),
+                image_id: image_id.clone(),
+                image_mime: image_mime.clone(),
+            }),
+            None => draft.history.push(state::ChatTurn::You(message.clone())),
+        }
+        append_pm_turn(&state, &project_id, "You", PmLogKind::Message, message.clone(), None, None, image);
         let reply = pm_converse_llm(&state, &draft.ticket, &draft.history).await;
         let (bubble, bubble_qid) = match &reply {
             Some(r) => {
@@ -2737,31 +2958,59 @@ async fn ui_pm_chat_message(
         };
         pm::refresh_checklist(&mut draft.ticket);
         draft.history.push(state::ChatTurn::Pm(bubble.clone()));
-        append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, bubble, None, bubble_qid.as_deref());
+        append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, bubble, None, bubble_qid.as_deref(), None);
         state.pm_drafts.lock().await.insert(id.clone(), draft);
-        let data = pm_chat_data(&state, Some(&id), None).await;
+        let data = pm_chat_data(&state, &headers, Some(&id), None).await;
         return Ok(Html(templates::pm_chat_main(&data)));
     }
 
     // ── opening message: starts a new grill draft ──
-    let project_id = form.project_id.as_deref().map(str::trim).unwrap_or("").to_string();
-    if message.is_empty() || project_id.is_empty() {
-        let data = pm_chat_data(&state, None, Some("Write a message to the PM and pick a project first.".into())).await;
-        return Ok(Html(templates::pm_chat_main(&data)));
-    }
+    // Project: legacy form field, else the topbar cookie, else first.
     let projects = state.store.list_projects().unwrap_or_default();
-    if !projects.iter().any(|p| p.id == project_id) {
-        let data = pm_chat_data(&state, None, Some("That project no longer exists — pick one and try again.".into())).await;
+    let project_id = form_project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| current_project_id(&state, &headers))
+        .or_else(|| projects.first().map(|p| p.id.clone()))
+        .unwrap_or_default();
+    if (message.is_empty() && image_bytes.is_none()) || project_id.is_empty() {
+        let data = pm_chat_data(&state, &headers, None, Some("Write a message to the PM first (add a project in the top bar if you have none).".into())).await;
         return Ok(Html(templates::pm_chat_main(&data)));
     }
+    if !projects.iter().any(|p| p.id == project_id) {
+        let data = pm_chat_data(&state, &headers, None, Some("That project no longer exists — pick one in the top bar and try again.".into())).await;
+        return Ok(Html(templates::pm_chat_main(&data)));
+    }
+    // Attach the opening image (if any) before the draft exists.
+    let image = match image_bytes {
+        Some(b) => match save_pm_image(&state, &project_id, &b) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                let msg = e.1.get("error").and_then(|v| v.as_str()).unwrap_or("that image could not be attached").to_string();
+                let data = pm_chat_data(&state, &headers, None, Some(msg)).await;
+                return Ok(Html(templates::pm_chat_main(&data)));
+            }
+        },
+        None => None,
+    };
     // Title from the opening message (word-boundary ≤80 chars);
     // description = full message. The human never fills structured
     // fields — the PM derives them.
     let title = pm::title_from_message(&message);
     let mut ticket = Ticket::new(Uuid::new_v4().to_string(), title, project_id.clone(), Size::M, Priority::Normal);
-    let _ = pm::apply_answer(&mut ticket, "q-description", &message);
-    let mut history: Vec<state::ChatTurn> = vec![state::ChatTurn::You(message.clone())];
-    append_pm_turn(&state, &project_id, "You", PmLogKind::Message, message.clone(), None, Some("q-description"));
+    let description = if message.is_empty() { "[image attached]".to_string() } else { message.clone() };
+    let _ = pm::apply_answer(&mut ticket, "q-description", &description);
+    let mut history: Vec<state::ChatTurn> = match &image {
+        Some((image_id, image_mime)) => vec![state::ChatTurn::YouImage {
+            text: message.clone(),
+            image_id: image_id.clone(),
+            image_mime: image_mime.clone(),
+        }],
+        None => vec![state::ChatTurn::You(message.clone())],
+    };
+    append_pm_turn(&state, &project_id, "You", PmLogKind::Message, message.clone(), None, Some("q-description"), image);
 
     // The PM estimates size/priority itself from the brief + the
     // project's existing tickets (spec §4) — the human never picks.
@@ -2777,7 +3026,7 @@ async fn ui_pm_chat_message(
     ticket.priority = est.priority;
     let estimate_text = format!("{} You can re-triage size/priority on the ticket page any time.", est.why);
     history.push(state::ChatTurn::Pm(estimate_text.clone()));
-    append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, estimate_text, None, None);
+    append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, estimate_text, None, None, None);
     pm::refresh_checklist(&mut ticket);
 
     // First PM reply: LLM-generated when a PM model is configured,
@@ -2795,14 +3044,14 @@ async fn ui_pm_chat_message(
     };
     pm::refresh_checklist(&mut ticket);
     history.push(state::ChatTurn::Pm(bubble.clone()));
-    append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, bubble, None, bubble_qid.as_deref());
+    append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, bubble, None, bubble_qid.as_deref(), None);
     let id = ticket.id.clone();
     state
         .pm_drafts
         .lock()
         .await
         .insert(id.clone(), state::PmDraft { ticket, history });
-    let data = pm_chat_data(&state, Some(&id), None).await;
+    let data = pm_chat_data(&state, &headers, Some(&id), None).await;
     Ok(Html(templates::pm_chat_main(&data)))
 }
 
@@ -2856,6 +3105,21 @@ async fn finalize_pm_draft(state: &AppState, id: &str) -> Result<Ticket, ApiErro
                 text.clone(),
                 None,
             ),
+            state::ChatTurn::YouImage { text, image_id, image_mime } => {
+                // Copy the PM-bucket image into the ticket's chat dir so
+                // the seeded ticket-chat turn serves it like any other.
+                let image = copy_pm_image(state, &ticket.project_id, &ticket.id, image_id, image_mime);
+                new_chat_message(
+                    &ticket.id,
+                    "You",
+                    None,
+                    None,
+                    None,
+                    ChatKind::Message,
+                    text.clone(),
+                    image,
+                )
+            }
         })
         .collect();
     let _ = state.store.append_chat_many(&ticket.id, &seed);
@@ -2870,6 +3134,7 @@ async fn finalize_pm_draft(state: &AppState, id: &str) -> Result<Ticket, ApiErro
 
 async fn pm_create_response(
     state: &AppState,
+    headers: &HeaderMap,
     id: &str,
 ) -> Result<(HeaderMap, Html<String>), ApiError> {
     match finalize_pm_draft(state, id).await {
@@ -2878,7 +3143,7 @@ async fn pm_create_response(
             if let Ok(v) = format!("/tickets/{}", ticket.id).parse() {
                 out.insert("HX-Redirect", v);
             }
-            let data = pm_chat_data(state, None, None).await;
+            let data = pm_chat_data(state, headers, None, None).await;
             Ok((out, Html(templates::pm_chat_main(&data))))
         }
         Err(e) => {
@@ -2890,7 +3155,7 @@ async fn pm_create_response(
                 .unwrap_or("could not create the ticket yet")
                 .to_string();
             let exists = state.pm_drafts.lock().await.contains_key(id);
-            let data = pm_chat_data(state, if exists { Some(id) } else { None }, Some(msg)).await;
+            let data = pm_chat_data(state, headers, if exists { Some(id) } else { None }, Some(msg)).await;
             Ok((HeaderMap::new(), Html(templates::pm_chat_main(&data))))
         }
     }
@@ -2902,7 +3167,7 @@ async fn ui_pm_chat_create(
     Path(id): Path<String>,
 ) -> Result<(HeaderMap, Html<String>), ApiError> {
     require_human(&state, &headers)?;
-    pm_create_response(&state, &id).await
+    pm_create_response(&state, &headers, &id).await
 }
 
 /// The human asks the PM to create the ticket anyway; the PM decides
@@ -2937,19 +3202,20 @@ async fn ui_pm_chat_skip(
         }
     }
     if let Some((project_id, case_text, decision_text)) = logged {
-        append_pm_turn(&state, &project_id, "You", PmLogKind::Message, case_text, None, Some("q-skip"));
-        append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, decision_text, None, Some("q-skip"));
+        append_pm_turn(&state, &project_id, "You", PmLogKind::Message, case_text, None, Some("q-skip"), None);
+        append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, decision_text, None, Some("q-skip"), None);
     }
     if missing {
         let data = pm_chat_data(
             &state,
+            &headers,
             None,
             Some("This grill draft no longer exists (the factory may have restarted) — start again.".into()),
         )
         .await;
         return Ok((HeaderMap::new(), Html(templates::pm_chat_main(&data))));
     }
-    let data = pm_chat_data(&state, Some(&id), None).await;
+    let data = pm_chat_data(&state, &headers, Some(&id), None).await;
     Ok((HeaderMap::new(), Html(templates::pm_chat_main(&data))))
 }
 
@@ -2960,7 +3226,7 @@ async fn ui_pm_chat_discard(
 ) -> Result<Html<String>, ApiError> {
     require_human(&state, &headers)?;
     state.pm_drafts.lock().await.remove(&id);
-    let data = pm_chat_data(&state, None, None).await;
+    let data = pm_chat_data(&state, &headers, None, None).await;
     Ok(Html(templates::pm_chat_main(&data)))
 }
 
@@ -3589,19 +3855,24 @@ mod profile_file_tests {
             .unwrap()
             .to_string();
 
-        // Open the intake as a chat: one free-text message (plus the
-        // project picker). No title/description/hint fields — the PM
-        // derives title + description from the message and estimates
-        // size/priority itself from the brief.
-        let form = format!("message=Export+button+downloads+a+CSV.+Customer+is+waiting+on+this.&project_id={project_id}");
+        // Open the intake as a chat: one free-text message, multipart
+        // like the real composer. No title/description/hint fields and
+        // no project picker — the project comes from the topbar cookie
+        // (the legacy project_id field is still honored here); the PM
+        // derives title + description and estimates size/priority.
+        let boundary = "PMBOUNDARY";
+        let mut body: Vec<u8> = Vec::new();
+        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"message\"\r\n\r\nExport button downloads a CSV. Customer is waiting on this.\r\n").as_bytes());
+        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"project_id\"\r\n\r\n{project_id}\r\n").as_bytes());
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
         let res = app
             .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
                     .uri("/ui/pm-chat/message")
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(Body::from(form))
+                    .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                    .body(Body::from(body))
                     .unwrap(),
             )
             .await
@@ -3635,6 +3906,70 @@ mod profile_file_tests {
             "opening chat message must land in the permanent log: {log:?}"
         );
 
+        // Image attach: opening message with a PNG — logged with the
+        // image, and the image itself serves from the PM endpoint.
+        let mut png = vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(b"factory-test-png-payload");
+        let boundary = "PMBOUNDARY";
+        let mut body: Vec<u8> = Vec::new();
+        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"message\"\r\n\r\nHere is the mockup for the export button\r\n").as_bytes());
+        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"project_id\"\r\n\r\n{project_id}\r\n").as_bytes());
+        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"mock.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
+        body.extend_from_slice(&png);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/ui/pm-chat/message")
+                    .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "image opening message");
+        let log = store.pm_log_for_project(&project_id).unwrap();
+        let with_image = log
+            .iter()
+            .find(|m| m.image_id.is_some())
+            .expect("pm log turn carrying the attached image");
+        assert_eq!(with_image.image_mime.as_deref(), Some("image/png"));
+        let image_id = with_image.image_id.clone().unwrap();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/ui/pm-chat/images/{project_id}/{image_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK, "pm image must serve");
+        let served = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        assert!(served.starts_with(&png[..8]), "served bytes must be the uploaded PNG");
+
+        // Topbar project switch: cookie set + bounce back to next.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/ui/project")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("project={project_id}&next=/pm")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SEE_OTHER);
+        let cookie = res.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
+        assert!(cookie.contains(&format!("factory_project={project_id}")), "cookie: {cookie}");
+        assert_eq!(res.headers().get("location").unwrap(), "/pm");
+
         // Try to skip grilling with a thin case: the PM decides, and
         // a one-word case is refused in chat — the draft stays
         // unpersisted and grilling continues.
@@ -3665,18 +4000,22 @@ mod profile_file_tests {
         // the PM bubble asks the next one — the grill completes in chat.
         let mut last_html = String::new();
         for answer in [
-            "Export+button+downloads+a+CSV+file%0AExisting+tests+still+pass",
-            "No+breaking+changes",
+            "Export button downloads a CSV file\nExisting tests still pass",
+            "No breaking changes",
         ] {
-            let form = format!("message={answer}&draft_id={draft_id}");
+            let boundary = "PMBOUNDARY";
+            let mut body: Vec<u8> = Vec::new();
+            body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"message\"\r\n\r\n{answer}\r\n").as_bytes());
+            body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"draft_id\"\r\n\r\n{draft_id}\r\n").as_bytes());
+            body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
             let res = app
                 .clone()
                 .oneshot(
                     Request::builder()
                         .method("POST")
                         .uri("/ui/pm-chat/message")
-                        .header("content-type", "application/x-www-form-urlencoded")
-                        .body(Body::from(form))
+                        .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                        .body(Body::from(body))
                         .unwrap(),
                 )
                 .await

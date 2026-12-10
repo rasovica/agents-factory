@@ -28,6 +28,8 @@ fn base(project_id: &str, author: &str, kind: PmLogKind, text: String) -> PmLogM
         text,
         ticket_id: None,
         question_id: None,
+        image_id: None,
+        image_mime: None,
         timestamp: chrono::Utc::now(),
     }
 }
@@ -84,6 +86,7 @@ pub fn turn_parts(turn: &ChatTurn) -> (&'static str, &str) {
     match turn {
         ChatTurn::Pm(text) => (PM_AUTHOR, text.as_str()),
         ChatTurn::You(text) => (HUMAN_AUTHOR, text.as_str()),
+        ChatTurn::YouImage { text, .. } => (HUMAN_AUTHOR, text.as_str()),
     }
 }
 

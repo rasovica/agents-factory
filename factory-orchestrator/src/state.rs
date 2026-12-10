@@ -114,6 +114,10 @@ pub enum ChatTurn {
     Pm(String),
     /// The human speaking (answer or skip case).
     You(String),
+    /// The human speaking with an attached image (stored under the
+    /// project's PM chat-images dir; copied into the ticket's dir when
+    /// the draft finalizes).
+    YouImage { text: String, image_id: String, image_mime: String },
 }
 
 #[derive(Clone)]
