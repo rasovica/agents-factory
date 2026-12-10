@@ -112,10 +112,10 @@ dialog h2{margin-top:0}
 .pm-shell{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0;gap:.5rem}
 body:has(.pm-shell){height:100vh;overflow:hidden}
 .pm-layout{display:flex;gap:1rem;flex:1;min-height:0;align-items:stretch}
-.pm-side{width:16rem;flex:none;overflow-y:auto;min-height:0;border-right:2px solid var(--line);padding-right:1rem}
+.pm-side{width:16rem;flex:none;overflow-y:auto;min-height:0;border-left:2px solid var(--line);padding-left:1rem}
 .pm-side ul{list-style:none;margin:0;padding:0}
 .pm-side li{margin:.5rem 0}
-@media (max-width:56rem){.pm-layout{flex-direction:column}.pm-side{width:100%;border-right:none;border-bottom:2px solid var(--line);max-height:30vh;padding:0 0 .5rem}}
+@media (max-width:56rem){.pm-layout{flex-direction:column}.pm-side{width:100%;border-left:none;border-top:2px solid var(--line);max-height:30vh;padding:.5rem 0 0}}
 .chat-scroll{flex:1;min-height:0;overflow-y:auto;padding:.25rem .25rem 1rem}
 .chat-scroll>.chat{margin:.5rem auto}
 .chat.tight{max-height:55vh;overflow-y:auto;padding-right:.25rem}
@@ -605,7 +605,7 @@ pub fn pm_chat_main(data: &PmChatData) -> String {
         ),
     };
     format!(
-        r##"<div id="pm-main" class="pm-layout"><aside class="pm-side" aria-labelledby="pm-side-h">{side}</aside><div class="pm-shell"><h1>PM chat</h1>{banner}{top}<div class="chat-scroll" tabindex="0" role="log" aria-label="{scroll_label}">{bubbles}</div>{bottom}</div></div>"##,
+        r##"<div id="pm-main" class="pm-layout"><div class="pm-shell"><h1>PM chat</h1>{banner}{top}<div class="chat-scroll" tabindex="0" role="log" aria-label="{scroll_label}">{bubbles}</div>{bottom}</div><aside class="pm-side" aria-labelledby="pm-side-h">{side}</aside></div>"##,
         side = pm_sidebar(data),
         scroll_label = scroll_label,
     )
