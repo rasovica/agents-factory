@@ -731,6 +731,7 @@ async fn main() {
     let mut steps = 0usize;
     let mut last_call_sig = String::new();
     let mut repeat_count = 0usize;
+    let mut seen_reads: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     loop {
         if steps >= cfg.max_steps {
@@ -841,6 +842,16 @@ async fn main() {
             ) {
                 iter_progress = true;
             }
+            // Exploring new ground counts as progress too — a Designer
+            // legitimately reads many files before submitting, and QA
+            // reads the diff surface. Re-reading the same target does
+            // not (that is the wandering the backstop exists to stop).
+            if matches!(name, "read_file" | "list_files") {
+                let target = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                if seen_reads.insert(format!("{name}:{target}")) {
+                    iter_progress = true;
+                }
+            }
             let res = execute_tool(&client, &cfg, name, &args).await;
             let result_text = match &res {
                 ToolOutcome::Result(t) => t.clone(),
@@ -862,9 +873,10 @@ async fn main() {
             }
         }
 
-        // No-progress backstop (spec §8): no diff change AND no
-        // milestone tool across many iterations. The repetition guard
-        // above catches true loops; this only stops endless wandering.
+        // No-progress backstop (spec §8): no diff change, no milestone
+        // tool and no new-ground reads across many iterations. The
+        // repetition guard above catches true loops; this only stops
+        // endless wandering.
         let hash = diff_hash(&cfg.worktree);
         if hash != last_hash || iter_progress {
             no_progress = 0;
@@ -873,7 +885,7 @@ async fn main() {
             no_progress += 1;
         }
         if no_progress >= 8 {
-            let reason = "loop detected: no progress in 8 steps (no diff change, no milestone tool)".to_string();
+            let reason = "loop detected: no progress in 8 steps (no diff change, no milestone tool, no new reads)".to_string();
             let _ = client.post_run("block", json!({"reason": reason})).await;
             eprintln!("[agent] BLOCKED: {reason}");
             std::process::exit(2);
