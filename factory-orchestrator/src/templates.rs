@@ -279,7 +279,7 @@ fn project_picker(shell: &ShellContext, next: &str) -> String {
         ));
     }
     format!(
-        r##"<form class="topbar-form" method="post" action="/ui/project"><label for="topbar-project">Project</label><select id="topbar-project" name="project">{opts}</select><input type="hidden" name="next" value="{next}"><button type="submit">Switch</button></form>"##,
+        r##"<form class="topbar-form" method="post" action="/ui/project"><label for="topbar-project">Project</label><select id="topbar-project" name="project" onchange="this.form.submit()">{opts}</select><input type="hidden" name="next" value="{next}"></form>"##,
         opts = opts,
         next = esc(next),
     )
@@ -526,7 +526,7 @@ fn getting_started(setup: &BoardSetup) -> String {
         return String::new();
     }
     let tail = if setup.has_project {
-        r##"<p class="meta">Then use <strong>+ New ticket</strong> above: the PM chat (first tab) grills you <strong>before</strong> the ticket is created, you approve it (and any design), it becomes Ready, and agents take it from there.</p>"##
+        r##"<p class="meta">Then use the <strong>PM chat</strong> tab: the PM grills you <strong>before</strong> the ticket is created, you approve it (and any design), it becomes Ready, and agents take it from there.</p>"##
     } else {
         ""
     };
@@ -537,7 +537,7 @@ fn getting_started(setup: &BoardSetup) -> String {
 
 pub fn board_page(tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>, setup: &BoardSetup, shell: &ShellContext) -> String {
     let body = format!(
-        "<div class=\"board-wrap\"><div class=\"board-toolbar\"><h1 class=\"sr-only\">Board</h1><a class=\"btn-primary\" href=\"/pm\">+ New ticket — talk to the PM</a></div>{setup}{board}</div>",
+        "<div class=\"board-wrap\"><div class=\"board-toolbar\"><h1 class=\"sr-only\">Board</h1></div>{setup}{board}</div>",
         setup = getting_started(setup),
         board = board_partial(tickets, infos),
     );
@@ -625,10 +625,11 @@ fn pm_sidebar(data: &PmChatData) -> String {
         s.push_str("<ul>");
         for t in &data.tickets {
             s.push_str(&format!(
-                r##"<li><a href="/tickets/{id}">{title}</a> {chip}</li>"##,
+                r##"<li><a href="/tickets/{id}">{title}</a> {chip} <span class="meta">{date}</span></li>"##,
                 id = esc(&t.id),
                 title = esc(&t.title),
                 chip = stage_chip(&t.stage),
+                date = t.created_at.format("%Y-%m-%d %H:%M"),
             ));
         }
         s.push_str("</ul>");
@@ -1352,11 +1353,32 @@ pub fn ticket_page(d: &TicketPageData, shell: &ShellContext) -> String {
     page(&format!("Ticket: {}", d.ticket.title), "", &next, &ticket_main(d), shell)
 }
 
+/// The prompt an agent page shows: its own approved override first,
+/// then the shared role-level prompt, then newest pending either way.
+/// `prompts` comes from store::list_prompts (newest first).
+fn effective_prompt_for<'a>(prompts: &'a [PromptVersion], agent: &Agent) -> Option<&'a PromptVersion> {
+    prompts
+        .iter()
+        .find(|p| p.approved && p.agent_id.as_deref() == Some(agent.id.as_str()))
+        .or_else(|| {
+            prompts
+                .iter()
+                .find(|p| p.approved && p.agent_id.is_none() && p.agent_role == agent.role)
+        })
+        .or_else(|| prompts.iter().find(|p| p.agent_id.as_deref() == Some(agent.id.as_str())))
+        .or_else(|| prompts.iter().find(|p| p.agent_role == agent.role))
+}
+
 pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], _projects: &[Project], shell: &ShellContext) -> String {
     let mut rows = String::new();
     for a in agents {
+        let skills_cell = if a.skills.is_empty() {
+            "— none loaded".to_string()
+        } else {
+            a.skills.join(", ")
+        };
         rows.push_str(&format!(
-            "<tr><td><a href=\"/agents/{}\">{}</a></td><td>{}</td><td>{}</td><td>{:.0}%</td><td>{:.0}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td><a href=\"/agents/{}\">{}</a></td><td>{}</td><td>{}</td><td>{:.0}%</td><td>{:.0}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             a.id,
             esc(&a.name),
             esc(a.role.as_str()),
@@ -1365,10 +1387,11 @@ pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], _projects: &[Pro
             a.score.tokens_per_success,
             a.score.loop_incidents,
             esc(&a.stack_fit.join(", ")),
+            esc(&skills_cell),
         ));
     }
     if agents.is_empty() {
-        rows.push_str(r##"<tr><td colspan="7">No agents yet. <a href="/projects">Add a project</a> — its team (Designer, Dev, QA, DevOps, HR) is created automatically — or use “Set up project team” on an existing project there.</td></tr>"##);
+        rows.push_str(r##"<tr><td colspan="8">No agents yet. <a href="/projects">Add a project</a> — its team (Designer, Dev, QA, DevOps, HR) is created automatically — or use “Set up project team” on an existing project there.</td></tr>"##);
     }
     let mut pending = String::new();
     for p in prompts.iter().filter(|p| !p.approved) {
@@ -1386,9 +1409,21 @@ pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], _projects: &[Pro
     }
     let mut versions = String::new();
     for p in prompts {
+        let applies = match &p.agent_id {
+            Some(aid) => format!(
+                "{} → {}",
+                p.agent_role.as_str(),
+                agents
+                    .iter()
+                    .find(|a| &a.id == aid)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| "agent".to_string())
+            ),
+            None => p.agent_role.as_str().to_string(),
+        };
         versions.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            esc(p.agent_role.as_str()),
+            esc(&applies),
             if p.approved { "Approved (active)" } else { "Pending" },
             p.created_at.format("%Y-%m-%d %H:%M"),
             esc(&p.content.chars().take(120).collect::<String>()),
@@ -1400,7 +1435,7 @@ pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], _projects: &[Pro
 <p>The <strong>PM</strong> is built into the orchestrator (host-side, no container — it grills you on every ticket). Each project gets its own roster of <strong>Designer, Dev, QA, DevOps and HR</strong> agents, run in ephemeral containers; QA always runs separately from Dev, and HR keeps the scorecards below. Adding a project creates this team automatically (or use <a href="/projects">Projects → Set up project team</a> for projects added earlier).</p></section>
 <section aria-labelledby="roster-h"><h2 id="roster-h">Roster &amp; scorecards</h2>
 <table><caption>Per-project agent roster with HR scorecards</caption>
-<thead><tr><th scope="col">Name</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">QA pass</th><th scope="col">Tokens / success</th><th scope="col">Loop incidents</th><th scope="col">Stack fit</th></tr></thead>
+<thead><tr><th scope="col">Name</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">QA pass</th><th scope="col">Tokens / success</th><th scope="col">Loop incidents</th><th scope="col">Stack fit</th><th scope="col">Skills</th></tr></thead>
 <tbody>{rows}</tbody></table></section>
 <section aria-labelledby="prompts-h"><h2 id="prompts-h">HR prompt proposals</h2>
 <div id="prompts"><ul>{pending}</ul>
@@ -1458,14 +1493,67 @@ pub fn agent_page(
         .map(|p| p.name.clone())
         .unwrap_or_else(|| agent.project_id.clone());
 
-    // Prompts are per-role; show the active (latest approved) one,
-    // falling back to the newest proposal for the role.
-    let prompt = prompts
+    // Effective prompt: this agent's own approved override wins over
+    // the shared role prompt (newest proposal as last fallback).
+    let chosen = effective_prompt_for(prompts, agent);
+    let prompt = chosen.map(|p| p.content.clone()).unwrap_or_default();
+    let prompt_meta = match chosen {
+        Some(p) if p.agent_id.as_deref() == Some(agent.id.as_str()) => format!(
+            "This agent's own prompt (overrides the shared {} role prompt). Saving replaces it immediately — other {} agents are unaffected.",
+            agent.role.as_str(),
+            agent.role.as_str()
+        ),
+        Some(_) => format!(
+            "Shared {} role prompt — {} has no prompt of its own yet. Saving here gives {} a personal prompt; other {} agents keep theirs.",
+            agent.role.as_str(),
+            esc(&agent.name),
+            esc(&agent.name),
+            agent.role.as_str()
+        ),
+        None => format!(
+            "No prompt loaded for {} yet. Saving gives {} its own prompt.",
+            esc(&agent.name),
+            esc(&agent.name)
+        ),
+    };
+
+    // Loaded-skills list + editor (checkboxes over the catalog).
+    let mut skills_html = String::new();
+    if agent.skills.is_empty() {
+        skills_html.push_str("<p class=\"meta\">No skills loaded. The PM loads role-default skills when a team is created — tick skills below to load some.</p>");
+    } else {
+        skills_html.push_str("<ul>");
+        for n in &agent.skills {
+            match crate::skills::by_name(n) {
+                Some(s) => skills_html.push_str(&format!(
+                    "<li><strong>{}</strong> — {}</li>",
+                    esc(&s.name),
+                    esc(&s.description)
+                )),
+                None => skills_html.push_str(&format!(
+                    "<li><strong>{}</strong> — (not in catalog)</li>",
+                    esc(n)
+                )),
+            }
+        }
+        skills_html.push_str("</ul>");
+    }
+    let checkboxes: String = crate::skills::catalog()
         .iter()
-        .find(|p| p.agent_role == agent.role && p.approved)
-        .or_else(|| prompts.iter().find(|p| p.agent_role == agent.role))
-        .map(|p| p.content.clone())
-        .unwrap_or_default();
+        .map(|s| {
+            format!(
+                "<label><input type=\"checkbox\" name=\"skills\" value=\"{}\"{}> <strong>{}</strong> — {}</label><br>",
+                esc(&s.name),
+                if agent.skills.contains(&s.name) { " checked" } else { "" },
+                esc(&s.name),
+                esc(&s.description)
+            )
+        })
+        .collect();
+    skills_html.push_str(&format!(
+        "<form hx-post=\"/ui/agents/{}/skills\"><fieldset><legend>Load skills</legend>{checkboxes}</fieldset><button type=\"submit\" class=\"primary\">Save skills</button></form>",
+        agent.id
+    ));
 
     let body = format!(
         "<p><a href=\"/agents\">← All agents</a></p><h1>{name}</h1>\
@@ -1480,11 +1568,14 @@ pub fn agent_page(
 <tr><th scope=\"row\">Loop incidents</th><td>{loops}</td></tr>\
 <tr><th scope=\"row\">Stack fit</th><td>{stack}</td></tr>\
 </tbody></table></section>\
+<section aria-labelledby=\"skills-h\"><h2 id=\"skills-h\">Loaded skills</h2>\
+{skills_html}\
+</section>\
 <section aria-labelledby=\"prompt-h\"><h2 id=\"prompt-h\">Prompt</h2>\
-<p class=\"meta\">The active prompt for the {role} role (shared by every {role} agent in this project). Saving replaces it immediately — HR proposals are for agent-suggested changes.</p>\
+<p class=\"meta\">{prompt_meta} HR proposals (unapproved) are for agent-suggested changes.</p>\
 <form hx-post=\"/ui/prompts/{agent_id}/edit\">\
 <label for=\"agent-prompt\">Prompt text</label>\
-<textarea id=\"agent-prompt\" name=\"content\" rows=\"12\" placeholder=\"No prompt override for this role yet — write one here.\">{prompt}</textarea>\
+<textarea id=\"agent-prompt\" name=\"content\" rows=\"12\" placeholder=\"Write this agent's prompt here…\">{prompt}</textarea>\
 <button type=\"submit\" class=\"primary\">Save prompt</button></form></section>\
 <section aria-labelledby=\"exp-h\"><h2 id=\"exp-h\">Experiences</h2>\
 <p class=\"meta\">This agent's personal notebook: lessons it keeps from working on this project — undocumented library bugs, codebase quirks, workarounds, personal flare. It curates them during runs (remember/forget) and they're injected into its context next time (~10% of a model window). You can edit or delete anything here.</p>\
@@ -1499,6 +1590,8 @@ pub fn agent_page(
         stack = esc(&agent.stack_fit.join(", ")),
         agent_id = agent.id,
         prompt = esc(&prompt),
+        prompt_meta = prompt_meta,
+        skills_html = skills_html,
         exp_fragment = experiences_fragment(&agent.id, experiences, used_chars),
     );
     page(&format!("Agent {}", agent.name), "/agents", "/agents", &body, shell)
@@ -1775,9 +1868,10 @@ mod tests {
         }
         let board = board_page(&[], &infos, &setup, &shell);
         // Intake lives on the PM chat tab (grill-before-create): the
-        // board toolbar links there; no dialog rides on the board.
-        assert!(board.contains("href=\"/pm\""), "toolbar must link to the PM chat tab");
-        assert!(board.contains("talk to the PM"), "toolbar link must name the PM chat");
+        // board carries no new-ticket button — the PM chat is reached
+        // from the topbar tab; no dialog rides on the board.
+        assert!(!board.contains("+ New ticket"), "board must not carry a new-ticket button");
+        assert!(!board.contains("talk to the PM"), "board must not carry a talk-to-PM button");
         assert!(!board.contains("nt-dialog"), "board must not carry the intake dialog");
         assert!(CSS.contains("dialog:not([open])"), "closed dialogs must never paint");
         assert!(!PAGE_JS.contains("showModal"), "board must not wire dialog opening");
@@ -1911,9 +2005,13 @@ pub fn prompts_fragment(prompts: &[PromptVersion]) -> String {
     }
     let mut versions = String::new();
     for p in prompts {
+        let applies = match &p.agent_id {
+            Some(_) => format!("{} (agent-specific)", p.agent_role.as_str()),
+            None => p.agent_role.as_str().to_string(),
+        };
         versions.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            esc(p.agent_role.as_str()),
+            esc(&applies),
             if p.approved { "Approved (active)" } else { "Pending" },
             p.created_at.format("%Y-%m-%d %H:%M"),
             esc(&p.content.chars().take(120).collect::<String>()),

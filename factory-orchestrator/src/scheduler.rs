@@ -299,7 +299,7 @@ async fn run_subrun(
         None => std::path::PathBuf::from("."),
     };
 
-    let prompt_override = state.store.active_prompt(&role).ok().flatten().unwrap_or_default();
+    let prompt_override = state.store.effective_prompt(&agent_id, &role).ok().flatten().unwrap_or_default();
     // In Podman mode the worktree is bind-mounted at /work inside the
     // container (podman.rs sets --workdir /work); the agent must use the
     // container-visible path — the host path does not exist in there.
@@ -327,6 +327,22 @@ async fn run_subrun(
     }
     if !prompt_override.trim().is_empty() {
         env.insert("FACTORY_PROMPT_OVERRIDE".into(), prompt_override);
+    }
+    // Loaded skills (deep SKILL.md instruction bodies, PM-assigned by
+    // role default or per-agent): injected whole, capped (see
+    // crate::skills::render_env). Unknown names are skipped there.
+    let agent_skills = state
+        .store
+        .get_agent(&agent_id)
+        .ok()
+        .flatten()
+        .map(|a| a.skills)
+        .unwrap_or_default();
+    if !agent_skills.is_empty() {
+        let rendered = crate::skills::render_env(&agent_skills);
+        if rendered.contains("## Skill:") {
+            env.insert("FACTORY_SKILLS".into(), rendered);
+        }
     }
     // The agent's own notebook (~10% of a model context, curated by the
     // agent itself): injected so lessons from past tickets compound.

@@ -482,10 +482,36 @@ impl Store {
         Ok(v)
     }
     /// Latest approved prompt content for a role (HR gate, spec §6).
+    /// Role-level only (`agent_id` None) — per-agent overrides are
+    /// resolved by `effective_prompt`.
     pub fn active_prompt(&self, role: &factory_domain::AgentRole) -> Result<Option<String>> {
+        Ok(self
+            .latest_approved_prompt(&|p| &p.agent_role == role && p.agent_id.is_none())?
+            .map(|p| p.content))
+    }
+
+    /// The prompt a specific agent actually runs with: its own latest
+    /// approved override if it has one, else the role-level prompt.
+    pub fn effective_prompt(
+        &self,
+        agent_id: &str,
+        role: &factory_domain::AgentRole,
+    ) -> Result<Option<String>> {
+        if let Some(p) = self.latest_approved_prompt(&|p| {
+            p.agent_id.as_deref() == Some(agent_id) && &p.agent_role == role
+        })? {
+            return Ok(Some(p.content));
+        }
+        self.active_prompt(role)
+    }
+
+    fn latest_approved_prompt(
+        &self,
+        pred: &dyn Fn(&PromptVersion) -> bool,
+    ) -> Result<Option<PromptVersion>> {
         let mut best: Option<PromptVersion> = None;
         for p in self.list_prompts()? {
-            if &p.agent_role == role && p.approved {
+            if pred(&p) && p.approved {
                 let take = match (&best, &p.approved_at) {
                     (None, _) => true,
                     (Some(b), Some(at)) => b.approved_at.map(|bat| at >= &bat).unwrap_or(true),
@@ -496,7 +522,7 @@ impl Store {
                 }
             }
         }
-        Ok(best.map(|p| p.content))
+        Ok(best)
     }
 
     // ── account metadata (never keys) ──

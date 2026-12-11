@@ -41,6 +41,7 @@ struct Config {
     lint_command: String,
     human_notes: String,
     prompt_override: String,
+    skills: String,
     ticket_history: String,
     experiences: String,
 }
@@ -89,6 +90,7 @@ fn parse_args() -> Result<Config, String> {
         lint_command: env("FACTORY_LINT_COMMAND").unwrap_or_default(),
         human_notes: env("FACTORY_HUMAN_NOTES").unwrap_or_default(),
         prompt_override: env("FACTORY_PROMPT_OVERRIDE").unwrap_or_default(),
+        skills: env("FACTORY_SKILLS").unwrap_or_default(),
         ticket_history: env("FACTORY_TICKET_HISTORY").unwrap_or_default(),
         experiences: env("FACTORY_EXPERIENCES").unwrap_or_default(),
     })
@@ -176,6 +178,9 @@ fn system_prompt(cfg: &Config, ticket: &Value) -> String {
     }
     if !cfg.prompt_override.trim().is_empty() {
         notes.push_str(&format!("\nApproved persona override (HR proposal, human-approved):\n{}\n", cfg.prompt_override));
+    }
+    if !cfg.skills.trim().is_empty() {
+        notes.push_str(&format!("\n{}\n", cfg.skills.trim()));
     }
     if !cfg.experiences.trim().is_empty() {
         notes.push_str(&format!("\n{}\n", cfg.experiences.trim()));

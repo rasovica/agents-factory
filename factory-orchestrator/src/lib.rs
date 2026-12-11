@@ -8,6 +8,7 @@ pub mod pm_log;
 pub mod podman;
 pub mod scheduler;
 pub mod server;
+pub mod skills;
 pub mod state;
 pub mod store;
 pub mod templates;

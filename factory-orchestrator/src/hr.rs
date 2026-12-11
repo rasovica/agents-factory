@@ -118,6 +118,10 @@ pub fn propose_prompt(role: AgentRole, content: impl Into<String>, rationale: im
         approved: false,
         approved_at: None,
         created_at: Utc::now(),
+        // HR proposals are role-level (they take effect for the role
+        // after approval); per-agent overrides come from the agent
+        // page or the PM.
+        agent_id: None,
     }
 }
 
@@ -135,6 +139,7 @@ mod tests {
             active: true,
             tools: vec![],
             stack_fit: stack.iter().map(|s| s.to_string()).collect(),
+            skills: vec![],
             score: Scorecard { qa_pass_rate: rate, tokens_per_success: 0.0, loop_incidents: 0 },
         }
     }

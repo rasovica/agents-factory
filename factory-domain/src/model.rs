@@ -244,6 +244,13 @@ pub struct Agent {
     pub active: bool,
     pub tools: Vec<String>,
     pub stack_fit: Vec<String>,
+    /// Skill names loaded for this agent (catalog names from
+    /// factory-orchestrator's skills module — proper SKILL.md files).
+    /// Assigned by role default when the PM creates the team; editable
+    /// on the agent page and via PM chat. Empty for agents created
+    /// before skills existed until the seed backfills role defaults.
+    #[serde(default)]
+    pub skills: Vec<String>,
     pub score: Scorecard,
 }
 
@@ -477,4 +484,11 @@ pub struct PromptVersion {
     pub approved: bool,
     pub approved_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    /// `None` = role-level prompt (every agent with this role, the
+    /// seeded default included); `Some(agent_id)` = that one agent's
+    /// personal override (e.g. saved from its page, or revised by the
+    /// PM on request). Stored prompt JSON from before this field
+    /// existed deserializes as `None` (role-level).
+    #[serde(default)]
+    pub agent_id: Option<String>,
 }

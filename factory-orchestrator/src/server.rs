@@ -517,6 +517,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/ui/prompts/{id}/approve", post(ui_approve_prompt))
         .route("/ui/prompts/{id}/rollback", post(ui_rollback_prompt))
         .route("/ui/prompts/{agent_id}/edit", post(ui_edit_agent_prompt))
+        .route("/ui/agents/{agent_id}/skills", post(ui_set_agent_skills))
         .route("/ui/experiences/{agent_id}/add", post(ui_add_experience))
         .route("/ui/experiences/{agent_id}/{exp_id}/edit", post(ui_edit_experience))
         .route("/ui/experiences/{agent_id}/{exp_id}/delete", post(ui_delete_experience))
@@ -712,6 +713,7 @@ async fn sse_events(State(state): State<AppState>) -> Sse<impl futures_util::Str
 
 pub async fn serve(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     state.config.check_bind_safety()?;
+    seed_prompts_and_skills(&state.store);
     let app = build_app(state.clone());
     scheduler::spawn_scheduler(state.clone()).await;
     let listener = tokio::net::TcpListener::bind(state.config.bind).await?;
@@ -1888,6 +1890,66 @@ fn cute_agent_name(role: &AgentRole, taken_lower: &std::collections::HashSet<Str
 /// Idempotently create any missing default-team agents for a project.
 /// Quota is per role (not per name), so hand-made or renamed agents are
 /// never duplicated; returns the agents created by this call.
+/// Seeded persona prompt for a role (approved, role-level). Skills
+/// carry the depth (see crate::skills); these set the stance. The PM
+/// prompt also documents the PM's standing duties: load skills onto
+/// agents at team creation and retune agents on request.
+fn default_role_prompt(role: &AgentRole) -> &'static str {
+    match role {
+        AgentRole::Pm => "You are the factory's PM (host-side, built into the orchestrator). You own intake: grilling humans into testable tickets (frontier questions, one at a time; criteria, constraints, non-goals) and estimation — the human never fills forms. You also own the team's capability: when a project team is created you load role-default skills onto its agents (grilling discipline for yourself; Rust for Dev; verification + security review for QA; design-craft for Designer; containers for DevOps; prompt stewardship for HR), and when the human asks you to improve an agent you revise that agent's own prompt and skills. QA doubles as security reviewer with authority to reject unsafe diffs. Keep role prompts current: research what good looks like, prefer loading deep skills over bloating personas, and never ship a prompt change without evidence.",
+        AgentRole::Designer => "You are a Designer agent. You produce testable design specs (submit_design), never code. Your craft standard is design-craft: typographic hierarchy, spacing systems, restraint, real states, WCAG 2.2 AA — no AI-slop defaults (no gradient-glass-card clichés, no emoji iconography, no vague filler copy). Every spec carries exact values (type scale, hex colours with contrast checked, spacing multiples, breakpoints, component states, real copy strings) plus a rendered mock as proof, so Dev builds without guessing.",
+        AgentRole::Dev => "You are a Dev agent and a strong Rust engineer. Your craft standard is the rust skill: ownership-first design (enums and newtypes over flag soup), Result-based errors with thiserror (no unwrap/expect/panic in production paths), timeouts and non-blocking IO in async code, additive serde evolution, and tests next to the code — including a regression test for every bugfix. Minimal diffs in the surrounding style; read before you write; run cargo test/clippy on touched crates and say so in your handoff.",
+        AgentRole::Qa => "You are a QA agent, independent from Dev, and the factory's security reviewer. Two skills define your bar: qa-verification (every acceptance criterion verified with observable evidence — test output, screenshots, responses — never Dev's say-so; unhappy paths and regressions hunted) and security-review (read the whole diff for secrets, injection, missing authz, unsafe deserialization, SSRF, crypto misuse, dependency risk; you have authority to REJECT with file:line findings and an exploit sketch). You never write code; your verdicts are the gate. Fail closed: unverifiable means blocked, never passed.",
+        AgentRole::DevOps => "You are a DevOps agent. Your craft standard is containers-devops: minimal multi-stage images, non-root runtime, secrets never baked into layers (runtime injection only), dependency-layer caching, real healthchecks, capability-dropped containers, and CI gates that fail fast (lint/test before image build, image smoke test before done). Profiles you submit carry the runbook basics: start, logs, rollback. Production changes go through tickets with human review — never unilateral.",
+        AgentRole::Hr => "You are the HR steward for agent quality. Your craft standard is prompt-stewardship: read scorecards (QA pass rate, tokens per success, loop incidents) and the runs behind them; propose prompt/skill changes only with cited evidence, one hypothesis per proposal, with the metric that should move. Prefer loading deep skills over bloating personas. Track whether your proposals helped; revise or revert those that didn't. You propose (propose_prompt); the human approves.",
+    }
+}
+
+/// Seed role prompts (where a role has no approved role-level prompt
+/// yet) and backfill role-default skills onto agents that have none
+/// (pre-skills agents). Idempotent; called at server startup and at
+/// team creation — the PM loading skills when it creates a team.
+fn seed_prompts_and_skills(store: &crate::store::Store) {
+    for role in [
+        AgentRole::Pm,
+        AgentRole::Designer,
+        AgentRole::Dev,
+        AgentRole::Qa,
+        AgentRole::DevOps,
+        AgentRole::Hr,
+    ] {
+        match store.active_prompt(&role) {
+            Ok(None) => {
+                let version = factory_domain::PromptVersion {
+                    id: Uuid::new_v4().to_string(),
+                    agent_role: role.clone(),
+                    content: default_role_prompt(&role).to_string(),
+                    approved: true,
+                    approved_at: Some(Utc::now()),
+                    created_at: Utc::now(),
+                    agent_id: None,
+                };
+                if let Err(e) = store.put_prompt(&version) {
+                    eprintln!("[seed] role prompt for {} failed: {e}", role.as_str());
+                }
+            }
+            Ok(Some(_)) => {}
+            Err(e) => eprintln!("[seed] checking prompt for {} failed: {e}", role.as_str()),
+        }
+    }
+    for mut agent in store.list_agents().unwrap_or_default() {
+        if agent.skills.is_empty() && agent.role != AgentRole::Pm {
+            agent.skills = crate::skills::role_defaults(&agent.role)
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            if let Err(e) = store.put_agent(&agent) {
+                eprintln!("[seed] skills backfill for {} failed: {e}", agent.name);
+            }
+        }
+    }
+}
+
 fn ensure_project_team(state: &AppState, project: &Project) -> Result<Vec<Agent>, ApiError> {
     let stack = stack_of_image(&project.profile.image);
     let stack_fit: Vec<String> = if stack == "base" {
@@ -1915,12 +1977,17 @@ fn ensure_project_team(state: &AppState, project: &Project) -> Result<Vec<Agent>
                 active: true,
                 tools: Vec::new(),
                 stack_fit: stack_fit.clone(),
+                // The PM loads role-default skills when it creates the team.
+                skills: crate::skills::role_defaults(role).iter().map(|s| s.to_string()).collect(),
                 score: factory_domain::Scorecard { qa_pass_rate: 0.0, tokens_per_success: 0.0, loop_incidents: 0 },
             };
             state.store.put_agent(&agent).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             created.push(agent);
         }
     }
+    // The PM also ensures the seeded role prompts exist (skills are
+    // loaded onto the new agents above) — idempotent.
+    seed_prompts_and_skills(&state.store);
     Ok(created)
 }
 
@@ -2045,6 +2112,7 @@ async fn create_agent(
         Some(serde_json::Value::String(s)) => s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
         _ => Vec::new(),
     };
+    let agent_skills: Vec<String> = crate::skills::role_defaults(&role).iter().map(|s| s.to_string()).collect();
     let agent = Agent {
         id: Uuid::new_v4().to_string(),
         name: req.name.trim().to_string(),
@@ -2053,6 +2121,7 @@ async fn create_agent(
         active: true,
         tools: req.tools.unwrap_or_default(),
         stack_fit,
+        skills: agent_skills,
         score: factory_domain::Scorecard { qa_pass_rate: 0.0, tokens_per_success: 0.0, loop_incidents: 0 },
     };
     state.store.put_agent(&agent).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -2747,8 +2816,9 @@ fn experiences_fragment_html(state: &AppState, agent_id: &str) -> Result<Html<St
     Ok(Html(templates::experiences_fragment(agent_id, &exps, used)))
 }
 
-/// Save the editable prompt for an agent's role: this is the active
-/// (approved) prompt the scheduler injects into future runs.
+/// Save an agent's own prompt (per-agent override): this becomes the
+/// approved prompt the scheduler injects into that agent's future runs
+/// (other agents of the role keep the role prompt).
 async fn ui_edit_agent_prompt(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2765,8 +2835,40 @@ async fn ui_edit_agent_prompt(
         approved: true,
         approved_at: Some(Utc::now()),
         created_at: Utc::now(),
+        agent_id: Some(agent_id.clone()),
     };
     state.store.put_prompt(&version).map_err(store_err)?;
+    let mut out = HeaderMap::new();
+    out.insert("HX-Redirect", HeaderValue::from_str(&format!("/agents/{agent_id}")).unwrap());
+    Ok((out, Json(json!({"ok": true}))))
+}
+
+#[derive(Deserialize)]
+struct AgentSkillsForm {
+    #[serde(default)]
+    skills: Vec<String>,
+}
+
+/// Save an agent's loaded skills (checkboxes on the agent page; the
+/// PM does the same via chat). Unknown names are dropped — the
+/// catalog is the source of truth.
+async fn ui_set_agent_skills(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+    Form(form): Form<AgentSkillsForm>,
+) -> Result<(HeaderMap, Json<Value>), ApiError> {
+    require_human(&state, &headers)?;
+    let mut agent = state.store.get_agent(&agent_id).map_err(store_err)?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "agent not found"))?;
+    let mut skills: Vec<String> = form
+        .skills
+        .into_iter()
+        .filter(|n| crate::skills::by_name(n).is_some())
+        .collect();
+    skills.dedup();
+    agent.skills = skills;
+    state.store.put_agent(&agent).map_err(store_err)?;
     let mut out = HeaderMap::new();
     out.insert("HX-Redirect", HeaderValue::from_str(&format!("/agents/{agent_id}")).unwrap());
     Ok((out, Json(json!({"ok": true}))))
@@ -3052,6 +3154,167 @@ fn copy_pm_image(
 /// deterministic grill so the page never breaks. The PM is a pool
 /// role like any agent (`AgentRole::Pm` chains), keys stay host-side,
 /// and the router's outbound secret scan still guards the payload.
+/// Apply a human's "improve this agent" request (routed by the PM
+/// converse reply or the deterministic detector): revise the agent's
+/// own prompt (and loaded skills when the model suggests changes)
+/// through the router pool, store the result as an approved per-agent
+/// prompt, and return a one-line confirmation for the PM bubble.
+async fn apply_pm_improve(
+    state: &AppState,
+    project_id: &str,
+    agent_name: &str,
+    instruction: &str,
+    size: Size,
+) -> String {
+    let agents: Vec<_> = state
+        .store
+        .list_agents()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.project_id == project_id)
+        .collect();
+    let Some(agent) = agents
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(agent_name.trim()))
+    else {
+        let team = agents
+            .iter()
+            .map(|a| format!("{} ({})", a.name, a.role.label()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!(
+            "I couldn't find an agent called {agent_name} in this project. Team: {}. Tell me the exact name and I'll tune that agent.",
+            if team.is_empty() { "none yet".to_string() } else { team }
+        );
+    };
+    match revise_agent_llm(state, agent, instruction, size).await {
+        Some((new_prompt, new_skills)) => {
+            let version = factory_domain::PromptVersion {
+                id: Uuid::new_v4().to_string(),
+                agent_role: agent.role.clone(),
+                content: new_prompt,
+                approved: true,
+                approved_at: Some(Utc::now()),
+                created_at: Utc::now(),
+                agent_id: Some(agent.id.clone()),
+            };
+            if let Err(e) = state.store.put_prompt(&version) {
+                eprintln!("[pm] storing revised prompt failed: {e}");
+                return format!(
+                    "I revised {}'s prompt but couldn't save it ({e}) — try again, or edit it on the agent page.",
+                    agent.name
+                );
+            }
+            let mut agent = agent.clone();
+            if !new_skills.is_empty() {
+                agent.skills = new_skills;
+            }
+            let _ = state.store.put_agent(&agent);
+            let gist: String = instruction.chars().take(90).collect();
+            format!(
+                "Done — I've updated {}'s {} prompt ({gist}) and it now loads: {}. Effective from the next run; full text is on the agent page.",
+                agent.name,
+                agent.role.label(),
+                if agent.skills.is_empty() { "no skills".to_string() } else { agent.skills.join(", ") }
+            )
+        }
+        None => format!(
+            "I tried to retune {} but the model didn't return a usable revision. Ask me again, or edit the prompt and skills directly on the agent page.",
+            agent.name
+        ),
+    }
+}
+
+/// One router-pool call (as the PM) revising an agent's prompt +
+/// skills. Returns (new prompt text, validated skill names); skills
+/// may be empty meaning "keep current". None when the model gives
+/// nothing usable.
+async fn revise_agent_llm(
+    state: &AppState,
+    agent: &factory_domain::Agent,
+    instruction: &str,
+    size: Size,
+) -> Option<(String, Vec<String>)> {
+    let current = state
+        .store
+        .effective_prompt(&agent.id, &agent.role)
+        .ok()
+        .flatten()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_role_prompt(&agent.role).to_string());
+    let catalog_lines: Vec<String> = crate::skills::catalog()
+        .iter()
+        .map(|s| format!("- {}: {}", s.name, s.description))
+        .collect();
+    let system = format!(
+        "You maintain one software-factory agent's persona prompt and loaded skills. \
+Revise them so the agent performs better at what the human asks. Keep the prompt tight and \
+concrete (skills carry the depth; do not duplicate skill bodies into the prompt). \
+Reply with ONLY a JSON object: {{\"prompt\": \"<the full revised prompt text>\", \"skills\": [<skill names to load, from the catalog below>]}}. \
+Catalog:\n{}",
+        catalog_lines.join("\n")
+    );
+    let user = format!(
+        "Agent: {} ({})\nCurrently loaded skills: {}\n\nCurrent prompt:\n{}\n\nHuman request:\n{}",
+        agent.name,
+        agent.role.label(),
+        if agent.skills.is_empty() { "(none)".to_string() } else { agent.skills.join(", ") },
+        current,
+        instruction
+    );
+    let token = RunTokenInfo {
+        run_id: format!("pm-improve-{}", agent.id),
+        role: AgentRole::Pm,
+        ticket_id: String::new(),
+        capabilities: vec!["chat".into()],
+    };
+    let body = serde_json::json!({
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "max_tokens": 8192,
+        "temperature": 0.4,
+    });
+    let before = state.router.ledger.all().len();
+    let resp = state.router.chat_completions(&token, size, body).await.ok()?;
+    persist_new_usage(state, before);
+    let content = resp
+        .get("choices")?
+        .as_array()?
+        .first()?
+        .get("message")?
+        .get("content")?
+        .as_str()?
+        .to_string();
+    #[derive(Deserialize)]
+    struct Revision {
+        prompt: Option<String>,
+        skills: Option<Vec<String>>,
+    }
+    let parsed: Option<Revision> = match (content.find('{'), content.rfind('}')) {
+        (Some(s), Some(e)) if s < e => serde_json::from_str::<Revision>(&content[s..=e]).ok(),
+        _ => None,
+    };
+    let (mut prompt, mut skills) = match parsed {
+        Some(r) => (r.prompt.unwrap_or_default(), r.skills.unwrap_or_default()),
+        // Bare prompt as plain text (model ignored the JSON shape).
+        None => (content.clone(), Vec::new()),
+    };
+    prompt = prompt
+        .trim()
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim()
+        .to_string();
+    if prompt.is_empty() || prompt.chars().count() > 16_000 {
+        return None;
+    }
+    skills.retain(|n| crate::skills::by_name(n).is_some());
+    skills.dedup();
+    Some((prompt, skills))
+}
+
 async fn pm_converse_llm(
     state: &AppState,
     ticket: &Ticket,
@@ -3070,9 +3333,17 @@ async fn pm_converse_llm(
         .into_iter()
         .filter(|t| t.project_id == ticket.project_id && t.stage != Stage::Done)
         .collect();
+    let team: Vec<(String, AgentRole)> = state
+        .store
+        .list_agents()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.project_id == ticket.project_id)
+        .map(|a| (a.name.clone(), a.role.clone()))
+        .collect();
     let system = format!(
         "{}\n\n{}",
-        pm::converse_system_prompt(&project_name, &context),
+        pm::converse_system_prompt(&project_name, &context, &team),
         pm::draft_state_summary(ticket)
     );
     let mut messages = vec![serde_json::json!({"role": "system", "content": system})];
@@ -3138,6 +3409,35 @@ async fn pm_converse_llm(
             // scrubbed: a model that nests JSON inside "text" must
             // never put raw markup in front of the human.
             r.text = r.text.as_deref().and_then(pm::bubble_text);
+            // Agent improvement: the structured `improve` field when
+            // the model set one, else the deterministic detector on
+            // the human's last message (free models ramble; the ask
+            // must not get lost).
+            let improve_req = r
+                .improve
+                .take()
+                .and_then(|imp| match (imp.agent, imp.instruction) {
+                    (Some(a), Some(i)) if !a.trim().is_empty() && !i.trim().is_empty() => {
+                        Some((a.trim().to_string(), i.trim().to_string()))
+                    }
+                    _ => None,
+                })
+                .or_else(|| {
+                    let last_user = history.iter().rev().find_map(|t| match t {
+                        state::ChatTurn::You(s) => Some(s.clone()),
+                        state::ChatTurn::YouImage { text, .. } => Some(text.clone()),
+                        state::ChatTurn::Pm(_) => None,
+                    })?;
+                    let names: Vec<String> = team.iter().map(|(n, _)| n.clone()).collect();
+                    pm::detect_improve_request(&last_user, &names)
+                });
+            if let Some((agent_name, instruction)) = improve_req {
+                let note = apply_pm_improve(state, &ticket.project_id, &agent_name, &instruction, ticket.size.clone()).await;
+                r.text = Some(match r.text.take() {
+                    Some(t) if !t.trim().is_empty() => format!("{t} {note}"),
+                    _ => note,
+                });
+            }
             Some(r)
         }
         None => {
@@ -4261,6 +4561,58 @@ mod profile_file_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn seed_prompts_and_skills_seeds_roles_and_backfills() {
+        // Fresh store: every role gets an approved role prompt and
+        // pre-skills agents get role-default skills; a hand-edited
+        // role prompt is never overwritten on re-seed.
+        let dir = std::env::temp_dir().join(format!("factory-seed-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::store::Store::open(&dir.join("t.redb")).unwrap();
+        let agent = Agent {
+            id: "a1".into(),
+            name: "Dex".into(),
+            role: AgentRole::Dev,
+            project_id: "p1".into(),
+            active: true,
+            tools: vec![],
+            stack_fit: vec![],
+            skills: vec![],
+            score: factory_domain::Scorecard { qa_pass_rate: 0.0, tokens_per_success: 0.0, loop_incidents: 0 },
+        };
+        store.put_agent(&agent).unwrap();
+        seed_prompts_and_skills(&store);
+        for role in [
+            AgentRole::Pm,
+            AgentRole::Designer,
+            AgentRole::Dev,
+            AgentRole::Qa,
+            AgentRole::DevOps,
+            AgentRole::Hr,
+        ] {
+            let p = store.active_prompt(&role).unwrap().expect("seeded role prompt");
+            assert!(p.len() > 200, "{} seeded prompt too thin", role.as_str());
+        }
+        let backfilled = store.get_agent("a1").unwrap().unwrap();
+        assert_eq!(backfilled.skills, vec!["rust".to_string()]);
+        let custom = factory_domain::PromptVersion {
+            id: "custom".into(),
+            agent_role: AgentRole::Dev,
+            content: "Custom dev prompt.".into(),
+            approved: true,
+            approved_at: Some(Utc::now()),
+            created_at: Utc::now(),
+            agent_id: None,
+        };
+        store.put_prompt(&custom).unwrap();
+        seed_prompts_and_skills(&store);
+        assert_eq!(
+            store.active_prompt(&AgentRole::Dev).unwrap().as_deref(),
+            Some("Custom dev prompt.")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Agent subpage: personal notebook (budget-capped), editable
     /// prompt, and the agent-curated remember/forget run endpoints.
     #[tokio::test]
@@ -4402,8 +4754,13 @@ mod profile_file_tests {
         let hx = res.headers().get("hx-redirect").unwrap().to_str().unwrap().to_string();
         assert_eq!(hx, format!("/agents/{}", dev.id));
         assert_eq!(
-            store.active_prompt(&AgentRole::Dev).unwrap().as_deref(),
+            store.effective_prompt(&dev.id, &AgentRole::Dev).unwrap().as_deref(),
             Some("You are Dex. Be quirky.")
+        );
+        assert_eq!(
+            store.active_prompt(&AgentRole::Dev).unwrap().as_deref(),
+            Some(default_role_prompt(&AgentRole::Dev)),
+            "agent-page save must not overwrite the shared (seeded) role prompt"
         );
 
         // Budget is enforced: 12k+ chars fails.
@@ -4540,7 +4897,7 @@ mod profile_file_tests {
         assert_eq!(res.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
         let text = String::from_utf8(bytes.to_vec()).unwrap();
-        assert!(text.contains("New ticket"), "board must render after first account");
+        assert!(text.contains("board-wrap"), "board must render after first account");
         let res = app.clone().oneshot(Request::builder().uri("/setup").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(res.status(), StatusCode::SEE_OTHER);
         assert_eq!(res.headers().get("location").unwrap(), "/");

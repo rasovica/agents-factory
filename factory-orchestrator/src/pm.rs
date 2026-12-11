@@ -20,7 +20,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use factory_domain::{DesignKind, Priority, Size, Stage, Ticket};
+use factory_domain::{AgentRole, DesignKind, Priority, Size, Stage, Ticket};
 
 /// The PM's own triage call for a new ticket: the human never estimates
 /// size/priority on a form — the PM reads the title/description (plus an
@@ -323,6 +323,20 @@ pub struct PmReply {
     /// The human's case for creating the ticket with missing detail;
     /// the PM decides via `evaluate_skip` (→ q-skip).
     pub skip_case: Option<String>,
+    /// Improve one agent (human: "make Dex better at X"): the PM
+    /// names the agent and the instruction; the orchestrator revises
+    /// that agent's own prompt/skills host-side. Not a ticket field.
+    #[serde(default)]
+    pub improve: Option<PmImprove>,
+}
+
+/// "Improve this agent" request carried by a PM reply.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PmImprove {
+    /// Exact agent name (as listed in the team context).
+    pub agent: Option<String>,
+    /// What to change, in the human's words.
+    pub instruction: Option<String>,
 }
 
 /// Accept either a single string or an array of strings (joined by
@@ -348,7 +362,7 @@ where
 /// System prompt for the host-side PM converse call. Carries the
 /// project context the PM owns (existing tickets) so the human never
 /// has to supply estimation context themselves.
-pub fn converse_system_prompt(project_name: &str, context_tickets: &[Ticket]) -> String {
+pub fn converse_system_prompt(project_name: &str, context_tickets: &[Ticket], team: &[(String, AgentRole)]) -> String {
     let mut ctx = String::from("Current open tickets in this project:\n");
     if context_tickets.is_empty() {
         ctx.push_str("- (none yet)\n");
@@ -360,6 +374,14 @@ pub fn converse_system_prompt(project_name: &str, context_tickets: &[Ticket]) ->
             ));
         }
     }
+    let mut team_ctx = String::from("Project team (agents you can improve on request):\n");
+    if team.is_empty() {
+        team_ctx.push_str("- (no agents yet — the team is created with the project)\n");
+    } else {
+        for (name, role) in team.iter().take(20) {
+            team_ctx.push_str(&format!("- {} ({})\n", name, role.label()));
+        }
+    }
     format!(
         "You are the PM of the software factory project \"{project_name}\". You talk with the human \
 in chat to turn a rough idea into a testable ticket. You own estimation (size/priority are already \
@@ -369,12 +391,12 @@ focused question at a time. When the human answers, distil their words into the 
 below (criteria one per line, plain and testable). If the human argues the ticket is detailed \
 enough already, put their case in skip_case. If the checklist is already met, briefly confirm in \
 one short sentence what you captured and ask nothing more — never tell the human to create \
-anything or click anything; the create control is right there in the UI.\n\
-{ctx}\n\
+anything or click anything; the create control is right there in the UI. You also own this team's prompts and skills: when the human asks you to improve, teach, fix, or retune an agent (by the exact name from the team list), set \"improve\" with that agent's name and the instruction in their words, and confirm briefly in text — the factory applies the revision (prompt and skill changes), so never just talk about it. When a team is created its agents are loaded with role-default skills (grilling for your own discipline; Rust for Dev; verification + security review for QA; design-craft for Designer; containers for DevOps; prompt stewardship for HR) — keep those current in your head when advising.\n\
+{ctx}{team_ctx}\n\
 Reply with ONLY a JSON object, no prose outside it:\n\
 {{\"text\": \"<what the human sees>\", \"criteria\": \"<optional, one per line>\", \
 \"constraints\": \"<optional>\", \"non_goals\": \"<optional>\", \
-\"design_need\": \"<optional: full|lightweight|skipped>\", \"skip_case\": \"<optional>\"}}\n\
+\"design_need\": \"<optional: full|lightweight|skipped>\", \"skip_case\": \"<optional>\", \"improve\": {{\"agent\": \"<optional: exact agent name>\", \"instruction\": \"<optional: what to change>\"}}}}\n\
 Omit fields you are not setting this turn. Keep \"text\" short and natural."
     )
 }
@@ -454,6 +476,36 @@ pub fn bubble_text(raw: &str) -> Option<String> {
     } else {
         Some(prose.to_string())
     }
+}
+
+/// Deterministic "improve this agent" detector (fallback when the
+/// converse model rambles): the human's message names a team agent
+/// and uses improve-ish language. Returns (agent name, the message)
+/// as the instruction. Team names are distinctive coined words, so a
+/// plain case-insensitive contains is acceptable here.
+pub fn detect_improve_request(message: &str, team_names: &[String]) -> Option<(String, String)> {
+    let lower = message.to_lowercase();
+    const KEYWORDS: &[&str] = &[
+        "improve",
+        "better at",
+        "better with",
+        "fix ",
+        "prompt",
+        "performance",
+        "teach",
+        "retune",
+        "tune ",
+        "skill",
+    ];
+    if !KEYWORDS.iter().any(|k| lower.contains(k)) {
+        return None;
+    }
+    for name in team_names {
+        if lower.contains(name.to_lowercase().as_str()) {
+            return Some((name.clone(), message.to_string()));
+        }
+    }
+    None
 }
 
 /// Apply structured updates from a PM reply to the draft ticket.
@@ -602,6 +654,27 @@ mod tests {
     }
 
     #[test]
+    fn detect_improve_request_matches_agent_and_keyword() {
+        let team = vec!["Dex".to_string(), "Tilly".to_string()];
+        let hit = detect_improve_request("please improve Dex, his prompts are weak on error handling", &team);
+        assert_eq!(hit.map(|(n, _)| n), Some("Dex".to_string()));
+        assert!(detect_improve_request("make the board nicer", &team).is_none());
+        assert!(
+            detect_improve_request("improve the build speed", &team).is_none(),
+            "keyword without a team name must not fire"
+        );
+    }
+
+    #[test]
+    fn parse_reply_reads_improve_field() {
+        let r = parse_reply(r#"{"text": "On it.", "improve": {"agent": "Dex", "instruction": "better error handling"}}"#)
+            .expect("reply parses");
+        let imp = r.improve.expect("improve parsed");
+        assert_eq!(imp.agent.as_deref(), Some("Dex"));
+        assert_eq!(imp.instruction.as_deref(), Some("better error handling"));
+    }
+
+    #[test]
     fn parse_reply_tolerates_fences_and_prose() {
         let bare = parse_reply(r#"{"text":"hi?","criteria":"A\nB"}"#).unwrap();
         assert_eq!(bare.text.as_deref(), Some("hi?"));
@@ -696,7 +769,9 @@ mod tests {
         other.id = "t-9".into();
         other.title = "Fix login redirect loop".into();
         other.priority = Priority::High;
-        let prompt = converse_system_prompt("agent-factory", &[other]);
+        let prompt = converse_system_prompt("agent-factory", &[other], &[("Dex".into(), AgentRole::Dev)]);
+        assert!(prompt.contains("Dex (Dev)"), "team must be in PM context");
+        assert!(prompt.contains("\"improve\""), "PM must know the improve field");
         assert!(prompt.contains("agent-factory"), "project named: {prompt}");
         assert!(prompt.contains("Fix login redirect loop"), "PM sees project tickets: {prompt}");
         assert!(prompt.contains("ONLY a JSON object"), "JSON contract stated: {prompt}");
