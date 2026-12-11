@@ -7,7 +7,20 @@ Rust workspace: `factory-domain` (model/stages/budgets), `factory-router`
 Live instance: http://127.0.0.1:4319 (WSL2 + Podman). Data home:
 `/home/user/work/agents-factory/.factory-data/`.
 
-## Deploy flow
+## Dev watcher (localhost preview — NOT shipping)
+
+`wsl-dev-watch.sh` watches `F:\Projects\agents-factory` (via `/mnt/f`) and
+on every `.rs` change syncs to the WSL workspace, rebuilds `factory-cli`,
+and restarts the server. ~35s per change. This is for **seeing** changes on
+localhost only — it does not commit or push.
+
+    wsl -d Ubuntu -e bash /mnt/c/Users/Admin/AppData/Local/Temp/opencode/wsl-dev-watch.sh
+
+Status messages land in `/tmp/wsl-dev-watch.msg` in WSL. If localhost stops
+refreshing, the watcher died — restart it. Shipping to `main` still follows
+the deploy flow below (and the batching rule).
+
+## Deploy flow (shipping to main)
 
 1. Edit in `F:\Projects\agents-factory`.
 2. `cargo test --workspace` (all green).
