@@ -894,11 +894,10 @@ async fn do_delete_ticket(state: &AppState, ticket: &Ticket) -> Result<(), ApiEr
 async fn do_cancel(state: &AppState, ticket: &Ticket) -> Result<(), ApiError> {
     state.cancelled.lock().await.insert(ticket.id.clone());
     state.paused.lock().await.remove(&ticket.id);
-    let busy = state.busy_ticket.lock().await.clone();
-    if busy.as_deref() == Some(ticket.id.as_str()) {
-        if let Some(mut child) = state.current_child.lock().await.take() {
-            let _ = child.kill().await;
-        }
+    // Kill this ticket's running child (keyed map; one-shot designer runs
+    // have no busy_ticket entry, so the old busy check missed them).
+    if let Some(mut child) = state.children.lock().await.remove(&ticket.id) {
+        let _ = child.kill().await;
     }
     log_human_event(state, &ticket.id, "run cancelled by human", true);
     Ok(())

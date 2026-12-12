@@ -149,8 +149,11 @@ pub struct AppState {
     pub pending_notes: Arc<Mutex<HashMap<String, String>>>,
     /// PM-chat grill drafts (ticket id -> draft), in-memory only (see PmDraft).
     pub pm_drafts: Arc<Mutex<HashMap<String, PmDraft>>>,
-    /// Currently running agent subprocess (for cancel/kill).
-    pub current_child: Arc<Mutex<Option<tokio::process::Child>>>,
+    /// Running agent subprocesses keyed by ticket id (for cancel/kill).
+    /// Keyed (not a single slot) because HTTP-triggered one-shot runs
+    /// (designer) can overlap the serial pipeline or each other; each
+    /// sub-run's wait loop must only ever poll its own child.
+    pub children: Arc<Mutex<HashMap<String, tokio::process::Child>>>,
     /// Global scheduler pause (tray "pause after current ticket"): when
     /// true the scheduler starts no new tickets; a running pipeline still
     /// finishes its current ticket.
@@ -173,7 +176,7 @@ impl AppState {
             cancelled: Arc::new(Mutex::new(HashSet::new())),
             pending_notes: Arc::new(Mutex::new(HashMap::new())),
             pm_drafts: Arc::new(Mutex::new(HashMap::new())),
-            current_child: Arc::new(Mutex::new(None)),
+            children: Arc::new(Mutex::new(HashMap::new())),
             global_paused: Arc::new(Mutex::new(false)),
             started_at: std::time::Instant::now(),
         }

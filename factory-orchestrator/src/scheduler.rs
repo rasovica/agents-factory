@@ -438,31 +438,34 @@ async fn run_subrun(
         }
     };
     {
-        let mut slot = state.current_child.lock().await;
-        *slot = Some(child);
+        // Keyed by ticket: concurrent one-shot runs (designer) must never
+        // overwrite another run's child handle (shared-slot race orphaned
+        // wait loops and left tickets stuck in DesignPending).
+        let mut map = state.children.lock().await;
+        map.insert(ticket.id.clone(), child);
     }
 
     let wall = Duration::from_secs(budget.default_wall_clock_secs.max(1));
-    let child_slot = state.current_child.clone();
     let wait_res = tokio::time::timeout(wall, async {
         loop {
             // cancellation check
             if state.cancelled.lock().await.contains(&ticket.id) {
-                if let Some(mut c) = state.current_child.lock().await.take() {
+                if let Some(mut c) = state.children.lock().await.remove(&ticket.id) {
                     let _ = c.kill().await;
                 }
                 return None;
             }
             let mut done = false;
             {
-                let mut slot = state.current_child.lock().await;
-                if let Some(c) = slot.as_mut() {
+                let mut map = state.children.lock().await;
+                if let Some(c) = map.get_mut(&ticket.id) {
                     match c.try_wait() {
                         Ok(Some(_status)) => done = true,
                         Ok(None) => {}
                         Err(_) => done = true,
                     }
                 } else {
+                    // Entry removed by the cancel endpoint (child killed there).
                     done = true;
                 }
             }
@@ -477,10 +480,10 @@ async fn run_subrun(
     let was_timeout = wait_res.is_err();
     let was_cancelled_inner = matches!(wait_res, Ok(None));
 
-    // Detach child handle (reaped by try_wait above or killed below).
+    // Detach this run's child handle (reaped by try_wait above or killed below).
     {
-        let mut slot = state.current_child.lock().await;
-        if let Some(mut c) = slot.take() {
+        let mut map = state.children.lock().await;
+        if let Some(mut c) = map.remove(&ticket.id) {
             match wait_res {
                 Ok(Some(())) => {
                     let _ = c.wait().await;
@@ -607,7 +610,6 @@ async fn run_subrun(
         ChatKind::Finished,
         &fin_text,
     );
-    let _ = child_slot;
     SubRunInfo { run, outcome }
 }
 
@@ -838,6 +840,12 @@ async fn run_pipeline(state: &AppState, ticket_id: &str) {
 /// Run a single Designer sub-run for a ticket in DesignPending.
 /// Triggered by the human from the ticket page (design gate, spec §4).
 pub async fn run_designer_once(state: AppState, ticket_id: String) {
+    // One designer sub-run per ticket at a time: a double-click would
+    // replace the children-map entry mid-flight and orphan the first
+    // run's wait loop (same ticket could then poll the new child).
+    if state.children.lock().await.contains_key(&ticket_id) {
+        return;
+    }
     let ticket = match state.store.get_ticket(&ticket_id).ok().flatten() {
         Some(t) => t,
         None => return,
