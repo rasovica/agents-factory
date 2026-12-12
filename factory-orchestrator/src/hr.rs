@@ -3,7 +3,7 @@
 
 use chrono::Utc;
 
-use factory_domain::{Agent, AgentRole, PromptVersion, Scorecard, Size, Ticket};
+use factory_domain::{Agent, AgentRole, PromptVersion, Scorecard, Ticket};
 
 pub struct Assignment {
     pub agent_id: String,
@@ -47,7 +47,7 @@ pub fn best_fit(
         return None;
     }
 
-    let explore = ticket.size == Size::S && hash_str(&ticket.id) % 10 == 0;
+    let explore = ticket.size == 2 && hash_str(&ticket.id) % 10 == 0;
     if explore && candidates.len() > 1 {
         candidates.sort_by(|a, b| {
             a.score
@@ -144,14 +144,14 @@ mod tests {
         }
     }
 
-    fn ticket(id: &str, size: Size) -> Ticket {
+    fn ticket(id: &str, size: u32) -> Ticket {
         Ticket::new(id, "work", "p1", size, Priority::Normal)
     }
 
     #[test]
     fn best_fit_picks_highest_score() {
         let agents = vec![agent("weak", 0.2, &["rust"]), agent("strong", 0.9, &["rust"])];
-        let a = best_fit(&agents, &ticket("t-1", Size::M), "rust", None).unwrap();
+        let a = best_fit(&agents, &ticket("t-1", 5), "rust", None).unwrap();
         assert_eq!(a.agent_id, "strong");
         assert!(!a.exploration);
     }
@@ -159,16 +159,16 @@ mod tests {
     #[test]
     fn best_fit_excludes_given_agent() {
         let agents = vec![agent("a", 0.9, &[]), agent("b", 0.5, &[])];
-        let pick = best_fit(&agents, &ticket("t-2", Size::M), "rust", Some("a")).unwrap();
+        let pick = best_fit(&agents, &ticket("t-2", 5), "rust", Some("a")).unwrap();
         assert_eq!(pick.agent_id, "b");
     }
 
     #[test]
     fn best_fit_none_when_no_candidates() {
-        assert!(best_fit(&[], &ticket("t-3", Size::M), "rust", None).is_none());
+        assert!(best_fit(&[], &ticket("t-3", 5), "rust", None).is_none());
         let mut inactive = agent("x", 1.0, &[]);
         inactive.active = false;
-        assert!(best_fit(&[inactive], &ticket("t-3", Size::M), "rust", None).is_none());
+        assert!(best_fit(&[inactive], &ticket("t-3", 5), "rust", None).is_none());
     }
 
     #[test]
@@ -186,7 +186,7 @@ mod tests {
     fn stack_fit_breaks_ties() {
         let a = agent("generic", 0.5, &[]);
         let b = agent("rusty", 0.5, &["rust"]);
-        let pick = best_fit(&[a, b], &ticket("t-9", Size::M), "rust", None).unwrap();
+        let pick = best_fit(&[a, b], &ticket("t-9", 5), "rust", None).unwrap();
         assert_eq!(pick.agent_id, "rusty");
     }
 }

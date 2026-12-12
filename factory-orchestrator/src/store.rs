@@ -564,6 +564,21 @@ impl Store {
         })
     }
 
+    pub fn delete_handoff(&self, key: &str) -> Result<()> {
+        self.delete(HANDOFFS, key)
+    }
+
+    /// Handoff keys starting with `prefix` (e.g. a project's git-import
+    /// state lives under `gitimport:{id}` and `gitimport:{id}:{scope}`).
+    pub fn handoff_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        Ok(self
+            .list(HANDOFFS)?
+            .into_iter()
+            .map(|(k, _)| k)
+            .filter(|k| k.starts_with(prefix))
+            .collect())
+    }
+
     pub fn delete_run_artifacts(&self, _run_id: &str) -> Result<()> {
         Ok(())
     }
@@ -592,7 +607,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_domain::{Priority, Size};
+    use factory_domain::Priority;
 
     fn tmp_db() -> (std::path::PathBuf, Store) {
         let dir = std::env::temp_dir().join(format!("factory-test-{}", uuid::Uuid::new_v4()));
@@ -604,7 +619,7 @@ mod tests {
     #[test]
     fn ticket_round_trip() {
         let (path, store) = tmp_db();
-        let mut t = Ticket::new("t-1", "fix bug", "p1", Size::M, Priority::High);
+        let mut t = Ticket::new("t-1", "fix bug", "p1", 5, Priority::High);
         t.acceptance_criteria = vec!["a".into(), "b".into()];
         store.put_ticket(&t).unwrap();
         let got = store.get_ticket("t-1").unwrap().unwrap();

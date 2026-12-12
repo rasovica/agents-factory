@@ -397,7 +397,7 @@ pub fn build_router(store: &Store, keys_path: &std::path::Path) -> (Arc<Pool>, A
     // Pm is host-side (no container) but routes through the same pool —
     // the PM-chat converse calls land here.
     for role in [AgentRole::Pm, AgentRole::Designer, AgentRole::Dev, AgentRole::Qa] {
-        for size in [factory_domain::Size::S, factory_domain::Size::M, factory_domain::Size::L] {
+        for size in [2, 5, 13] {
             let chain: Vec<(String, String)> = accounts
                 .iter()
                 .filter(|a| a.enabled)

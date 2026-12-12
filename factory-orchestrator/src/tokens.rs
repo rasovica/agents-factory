@@ -104,7 +104,7 @@ pub fn validate(store: &Store, token: &str, required: &str) -> Result<RunTokenIn
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_domain::{Priority, Run, RunStatus, Size, Ticket};
+    use factory_domain::{Priority, Run, RunStatus, Ticket};
 
     fn store_with_run(role: AgentRole) -> (Store, String, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("factory-tok-{}", uuid::Uuid::new_v4()));
@@ -128,7 +128,7 @@ mod tests {
         run.token_hash = hash_token(&token);
         store.put_run(&run).unwrap();
         // ticket must exist for realism
-        let _ = store.put_ticket(&Ticket::new("t-1", "x", "p", Size::M, Priority::Normal));
+        let _ = store.put_ticket(&Ticket::new("t-1", "x", "p", 5, Priority::Normal));
         (store, token, path)
     }
 

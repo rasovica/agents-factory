@@ -7,8 +7,6 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::model::Size;
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BudgetConfig {
     pub default_steps: usize,
@@ -18,17 +16,29 @@ pub struct BudgetConfig {
 }
 
 impl BudgetConfig {
-    pub fn for_size(size: Size) -> BudgetConfig {
+    pub fn for_size(size: u32) -> BudgetConfig {
         // Generous by design: we drive free OpenRouter models, which
         // explore a lot, re-read files, and pay a cold build per
         // attempt. Tight step caps just force pointless restarts that
         // burn the accumulated worktree/context for no reason — the
         // repetition + no-progress guards in the agent are the real
         // loop terminators; these numbers are only runaway ceilings.
+        //
+        // Fibonacci sizes (1, 2, 3, 5, 8, 13, 21, 34, 55, 89) map to
+        // budgets: canonical T-shirt values are 2=S, 5=M, 13=L.
         match size {
-            Size::S => BudgetConfig { default_steps: 30, default_tokens: 2_000_000, default_wall_clock_secs: 3600, max_fix_rounds: 2 },
-            Size::M => BudgetConfig { default_steps: 80, default_tokens: 8_000_000, default_wall_clock_secs: 7200, max_fix_rounds: 3 },
-            Size::L => BudgetConfig { default_steps: 160, default_tokens: 20_000_000, default_wall_clock_secs: 14400, max_fix_rounds: 4 },
+            1 => BudgetConfig { default_steps: 20, default_tokens: 1_000_000, default_wall_clock_secs: 1800, max_fix_rounds: 2 },
+            2 => BudgetConfig { default_steps: 30, default_tokens: 2_000_000, default_wall_clock_secs: 3600, max_fix_rounds: 2 },
+            3 => BudgetConfig { default_steps: 50, default_tokens: 4_000_000, default_wall_clock_secs: 5400, max_fix_rounds: 3 },
+            5 => BudgetConfig { default_steps: 80, default_tokens: 8_000_000, default_wall_clock_secs: 7200, max_fix_rounds: 3 },
+            8 => BudgetConfig { default_steps: 120, default_tokens: 14_000_000, default_wall_clock_secs: 10800, max_fix_rounds: 4 },
+            13 => BudgetConfig { default_steps: 160, default_tokens: 20_000_000, default_wall_clock_secs: 14400, max_fix_rounds: 4 },
+            21 => BudgetConfig { default_steps: 220, default_tokens: 30_000_000, default_wall_clock_secs: 21600, max_fix_rounds: 5 },
+            34 => BudgetConfig { default_steps: 300, default_tokens: 45_000_000, default_wall_clock_secs: 28800, max_fix_rounds: 5 },
+            55 => BudgetConfig { default_steps: 400, default_tokens: 65_000_000, default_wall_clock_secs: 36000, max_fix_rounds: 6 },
+            89 => BudgetConfig { default_steps: 550, default_tokens: 100_000_000, default_wall_clock_secs: 50400, max_fix_rounds: 6 },
+            // Unknown values fall back to M (5) config
+            _ => BudgetConfig { default_steps: 80, default_tokens: 8_000_000, default_wall_clock_secs: 7200, max_fix_rounds: 3 },
         }
     }
 }
@@ -135,7 +145,7 @@ mod tests {
 
     #[test]
     fn budget_starts_zero() {
-        let b = RunBudget::new(&BudgetConfig::for_size(Size::M));
+        let b = RunBudget::new(&BudgetConfig::for_size(5));
         assert_eq!(b.steps_elapsed, 0);
         assert_eq!(b.tokens_elapsed, 0);
         assert!(!b.is_exhausted());
@@ -143,7 +153,7 @@ mod tests {
 
     #[test]
     fn steps_cap_hard_stops() {
-        let cfg = BudgetConfig { default_steps: 3, ..BudgetConfig::for_size(Size::S) };
+        let cfg = BudgetConfig { default_steps: 3, ..BudgetConfig::for_size(2) };
         let mut b = RunBudget::new(&cfg);
 
         b.record_step(true);
@@ -158,7 +168,7 @@ mod tests {
 
     #[test]
     fn tokens_cap_hard_stops() {
-        let cfg = BudgetConfig { default_tokens: 1000, ..BudgetConfig::for_size(Size::S) };
+        let cfg = BudgetConfig { default_tokens: 1000, ..BudgetConfig::for_size(2) };
         let mut b = RunBudget::new(&cfg);
 
         b.add_tokens(400, 400);
@@ -171,7 +181,7 @@ mod tests {
 
     #[test]
     fn no_progress_cap_hard_stops() {
-        let cfg = BudgetConfig { default_steps: 100, ..BudgetConfig::for_size(Size::S) };
+        let cfg = BudgetConfig { default_steps: 100, ..BudgetConfig::for_size(2) };
         let mut b = RunBudget::new(&cfg);
 
         // 5 no-progress steps is the max (configurable)
@@ -187,7 +197,7 @@ mod tests {
 
     #[test]
     fn wall_clock_cap_hard_stops() {
-        let cfg = BudgetConfig { default_wall_clock_secs: 1, ..BudgetConfig::for_size(Size::S) };
+        let cfg = BudgetConfig { default_wall_clock_secs: 1, ..BudgetConfig::for_size(2) };
         let mut b = RunBudget::new(&cfg);
 
         // In a real test we'd mock Instant; here just verify the field is compared.
@@ -197,8 +207,8 @@ mod tests {
 
     #[test]
     fn size_tiered_budgets_differ() {
-        let s = BudgetConfig::for_size(Size::S);
-        let l = BudgetConfig::for_size(Size::L);
+        let s = BudgetConfig::for_size(2);
+        let l = BudgetConfig::for_size(13);
         assert!(l.default_steps > s.default_steps);
         assert!(l.default_tokens > s.default_tokens);
         assert!(l.max_fix_rounds >= s.max_fix_rounds);

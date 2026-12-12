@@ -173,11 +173,11 @@ impl StageMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{DesignKind, Priority, Size};
+    use crate::model::{DesignKind, Priority};
 
     /// A ticket that satisfies the PM handoff checklist.
     fn ready_ticket() -> Ticket {
-        let mut t = Ticket::new("t-1", "fix bug", "proj-a", Size::M, Priority::Normal);
+        let mut t = Ticket::new("t-1", "fix bug", "proj-a", 5, Priority::Normal);
         t.acceptance_criteria.push("build passes".into());
         t.constraints = "no breaking changes".into();
         t.pm_checklist_met = true;
@@ -185,7 +185,7 @@ mod tests {
     }
 
     fn machine_to_ready() -> StageMachine {
-        let mut m = StageMachine::new(ready_ticket(), crate::budget::BudgetConfig::for_size(Size::M));
+        let mut m = StageMachine::new(ready_ticket(), crate::budget::BudgetConfig::for_size(5));
         m.advance(StageEvent::TicketCreated).unwrap();
         m.advance(StageEvent::GrillComplete).unwrap(); // NeedsGrilling
         m.advance(StageEvent::GrillComplete).unwrap(); // DesignPending
@@ -203,21 +203,21 @@ mod tests {
 
     #[test]
     fn new_starts_intake() {
-        let m = StageMachine::new(ready_ticket(), crate::budget::BudgetConfig::for_size(Size::M));
+        let m = StageMachine::new(ready_ticket(), crate::budget::BudgetConfig::for_size(5));
         assert_eq!(m.current(), Stage::Intake);
     }
 
     #[test]
     fn grilling_requires_checklist() {
-        let t = Ticket::new("t-1", "fix bug", "proj-a", Size::M, Priority::Normal);
-        let mut m = StageMachine::new(t, crate::budget::BudgetConfig::for_size(Size::M));
+        let t = Ticket::new("t-1", "fix bug", "proj-a", 5, Priority::Normal);
+        let mut m = StageMachine::new(t, crate::budget::BudgetConfig::for_size(5));
         let err = m.advance(StageEvent::GrillComplete).unwrap_err();
         assert_eq!(err, TransitionError::UnreadyForTransition);
     }
 
     #[test]
     fn complete_grilling_with_checklist() {
-        let mut m = StageMachine::new(ready_ticket(), crate::budget::BudgetConfig::for_size(Size::M));
+        let mut m = StageMachine::new(ready_ticket(), crate::budget::BudgetConfig::for_size(5));
         assert_eq!(m.advance(StageEvent::GrillComplete).unwrap(), Stage::NeedsGrilling);
         assert_eq!(m.advance(StageEvent::GrillComplete).unwrap(), Stage::DesignPending);
     }
@@ -226,7 +226,7 @@ mod tests {
     fn design_path_skips_designer() {
         let mut t = ready_ticket();
         t.design_need = Some(DesignKind::Skipped);
-        let mut m = StageMachine::new(t, crate::budget::BudgetConfig::for_size(Size::M));
+        let mut m = StageMachine::new(t, crate::budget::BudgetConfig::for_size(5));
         assert_eq!(m.advance(StageEvent::GrillComplete).unwrap(), Stage::NeedsGrilling);
         assert_eq!(m.advance(StageEvent::GrillComplete).unwrap(), Stage::DesignPending);
         // Skipped designer: straight to review, then Ready on approval.
@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn qa_fail_loops_within_budget_then_blocks() {
         // Bounded fix rounds from the size budget (M tier), then Blocked.
-        let rounds = crate::budget::BudgetConfig::for_size(Size::M).max_fix_rounds;
+        let rounds = crate::budget::BudgetConfig::for_size(5).max_fix_rounds;
         let mut m = machine_to_qa();
         for r in 1..=rounds {
             assert_eq!(m.advance(StageEvent::QaFail).unwrap(), Stage::FixLoop);
@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn block_on_consecutive_no_progress() {
-        let mut m = StageMachine::new(ready_ticket(), crate::budget::BudgetConfig::for_size(Size::M));
+        let mut m = StageMachine::new(ready_ticket(), crate::budget::BudgetConfig::for_size(5));
         for _ in 0..6 {
             m.record_no_progress();
         }
@@ -283,7 +283,7 @@ mod tests {
     fn blocked_is_terminal() {
         let mut m = machine_to_qa();
         // Exhaust fix rounds -> Blocked
-        let rounds = crate::budget::BudgetConfig::for_size(Size::M).max_fix_rounds;
+        let rounds = crate::budget::BudgetConfig::for_size(5).max_fix_rounds;
         for _ in 0..=rounds {
             let s = m.advance(StageEvent::QaFail).unwrap();
             if s == Stage::FixLoop {
@@ -303,7 +303,7 @@ mod tests {
         assert_eq!(m.advance(StageEvent::DevStart).unwrap_err(), TransitionError::InvalidTransition);
 
         // DevStart is invalid from Intake.
-        let mut fresh = StageMachine::new(ready_ticket(), crate::budget::BudgetConfig::for_size(Size::M));
+        let mut fresh = StageMachine::new(ready_ticket(), crate::budget::BudgetConfig::for_size(5));
         assert_eq!(fresh.advance(StageEvent::DevStart).unwrap_err(), TransitionError::InvalidTransition);
     }
 

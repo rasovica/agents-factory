@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use factory_domain::{
-    AgentRole, ChatKind, ChatMessage, Priority, Run, RunEvent, RunEventKind, RunStatus, Size,
-    Stage, StageEvent, StageMachine, Ticket,
+    AgentRole, ChatKind, ChatMessage, Priority, Run, RunEvent, RunEventKind, RunStatus, Stage,
+    StageEvent, StageMachine, Ticket,
 };
 use uuid::Uuid;
 
@@ -633,7 +633,7 @@ fn pick_agent(state: &AppState, ticket: &Ticket, role: AgentRole, exclude: Optio
 }
 
 fn is_risky(state: &AppState, ticket: &Ticket) -> bool {
-    if ticket.size == Size::L {
+    if ticket.size == 13 {
         return true;
     }
     if let Ok(Some(p)) = state.store.get_project(&ticket.project_id) {
@@ -910,8 +910,10 @@ mod tests {
             image: "localhost/agent-factory-rust:v1".into(),
             test_command: "cargo test".into(),
             lint_command: String::new(),
-            budgets: BudgetConfig::for_size(Size::M),
+            budgets: BudgetConfig::for_size(5),
             model_policy: factory_domain::ModelPolicy::default(),
+            estimation_type: factory_domain::EstimationType::TShirt,
+            git_subdir: String::new(),
         };
         state
             .store
@@ -924,14 +926,14 @@ mod tests {
             .unwrap();
 
         // An L ticket re-triaged up must actually get the L budget.
-        let mut ticket = Ticket::new("t1", "big", "p1", Size::L, Priority::Normal);
+        let mut ticket = Ticket::new("t1", "big", "p1", 13, Priority::Normal);
         let b = effective_budget(&state, &ticket);
         assert_eq!(b.default_steps, 160, "L tier steps must win over the M profile");
         assert_eq!(b.default_tokens, 20_000_000);
         assert_eq!(b.max_fix_rounds, 4);
 
         // An S ticket keeps at least the profile floor.
-        ticket.size = Size::S;
+        ticket.size = 2;
         let b = effective_budget(&state, &ticket);
         assert_eq!(b.default_steps, 80, "profile floor applies to smaller tiers");
 

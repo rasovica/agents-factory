@@ -23,8 +23,8 @@ use uuid::Uuid;
 
 use factory_domain::{
     Account, Agent, AgentRole, AgentExperience, ChatKind, ChatMessage, Design, DesignKind,
-    EXPERIENCE_CHAR_BUDGET, PmLogKind, PmLogMessage, Priority, Project, Profile, RunEvent,
-    RunEventKind, RunStatus, RunTokenInfo, Size, Stage, StageEvent, Ticket,
+    EstimationType, EXPERIENCE_CHAR_BUDGET, PmLogKind, PmLogMessage, Priority, Project, Profile,
+    RunEvent, RunEventKind, RunStatus, RunTokenInfo, Stage, StageEvent, Ticket,
 };
 use factory_router::{PoolAccount, RouterError};
 
@@ -449,6 +449,10 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/projects/{id}/profile/confirm", post(confirm_profile_ep))
         .route("/api/projects/{id}/setup-team", post(setup_team_ep))
         .route("/api/projects/{id}/import-git", post(import_git_ep))
+        .route("/api/projects/{id}/sync-git", post(sync_git_ep))
+        .route("/api/projects/{id}/git-sync/forget", post(forget_git_ep))
+        .route("/api/projects/{id}/git-ref/{hash}", get(git_ref_ep))
+        .route("/api/projects/{id}/estimation", post(set_estimation_ep))
         .route("/api/projects/{id}/pm-log", get(list_pm_log_ep))
         .route("/api/projects/{id}", delete(delete_project_ep))
         .route("/api/agents", post(create_agent).get(list_agents_ep))
@@ -516,6 +520,8 @@ pub fn build_app(state: AppState) -> Router {
         .route("/ui/projects/{id}/devops", post(ui_devops_project))
         .route("/ui/projects/{id}/setup-team", post(ui_setup_team))
         .route("/ui/projects/{id}/import-git", post(ui_import_git))
+        .route("/ui/projects/{id}/sync-git", post(ui_sync_git))
+        .route("/ui/projects/{id}/estimation", post(ui_set_estimation))
         .route("/ui/prompts/{id}/approve", post(ui_approve_prompt))
         .route("/ui/prompts/{id}/rollback", post(ui_rollback_prompt))
         .route("/ui/prompts/{agent_id}/edit", post(ui_edit_agent_prompt))
@@ -743,9 +749,9 @@ async fn chat_completions(
         run_info(&state, &headers, "chat")?
     };
     let size = if info.ticket_id.is_empty() {
-        Size::M
+        5
     } else {
-        state.store.get_ticket(&info.ticket_id).ok().flatten().map(|t| t.size).unwrap_or(Size::M)
+        state.store.get_ticket(&info.ticket_id).ok().flatten().map(|t| t.size).unwrap_or(5)
     };
     let before = state.router.ledger.all().len();
     match state.router.chat_completions(&info, size, body).await {
@@ -964,13 +970,25 @@ fn do_triage(
 ) -> Result<(), ApiError> {
     let mut changes: Vec<String> = Vec::new();
     if let Some(s) = size.map(str::trim).filter(|s| !s.is_empty()) {
-        let parsed = Size::parse(s)
-            .ok_or_else(|| err(StatusCode::BAD_REQUEST, "size must be S, M or L"))?;
+        // Look up project estimation_type for parsing/display
+        let estimation_type = state
+            .store
+            .get_project(&ticket.project_id)
+            .ok()
+            .flatten()
+            .map(|p| p.profile.estimation_type)
+            .unwrap_or_default();
+        let parsed = factory_domain::parse_size(s, estimation_type.clone()).ok_or_else(|| {
+            err(
+                StatusCode::BAD_REQUEST,
+                "size must be S/M/L (T-shirt) or a Fibonacci number (1, 2, 3, 5, 8, 13, 21, 34, 55, 89)",
+            )
+        })?;
         if parsed != ticket.size {
             changes.push(format!(
                 "size {} → {}",
-                templates::size_label(&ticket.size),
-                templates::size_label(&parsed)
+                templates::size_label(ticket.size, estimation_type.clone()),
+                templates::size_label(parsed, estimation_type)
             ));
             ticket.size = parsed;
         }
@@ -1052,12 +1070,25 @@ fn create_ticket_internal(state: &AppState, req: &CreateTicketReq) -> Result<Tic
     if req.project_id.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "project_id is required"));
     }
+    // Size parsing follows the target project's estimation scheme.
+    let estimation_type = state
+        .store
+        .get_project(&req.project_id)
+        .ok()
+        .flatten()
+        .map(|p| p.profile.estimation_type)
+        .unwrap_or_default();
     let size = req
         .size
         .as_deref()
-        .map(Size::parse)
-        .unwrap_or(Some(Size::M))
-        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "size must be S, M or L"))?;
+        .map(|s| factory_domain::parse_size(s, estimation_type))
+        .unwrap_or(Some(5))
+        .ok_or_else(|| {
+            err(
+                StatusCode::BAD_REQUEST,
+                "size must be S/M/L or a Fibonacci number (1, 2, 3, 5, 8, 13, 21, 34, 55, 89)",
+            )
+        })?;
     let priority = match req.priority.as_deref() {
         Some("Low") => Priority::Low,
         Some("High") => Priority::High,
@@ -1764,6 +1795,25 @@ struct CreateProjectReq {
     image: Option<String>,
     test_command: Option<String>,
     lint_command: Option<String>,
+    /// "tshirt" (default) or "fibonacci" — the project's estimation scheme.
+    estimation_type: Option<String>,
+    /// Repo folder scope for git import/sync (monorepos: the app folder).
+    git_subdir: Option<String>,
+}
+
+fn parse_estimation_type(s: &str) -> Option<EstimationType> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "tshirt" | "t-shirt" | "t_shirt" | "sml" => Some(EstimationType::TShirt),
+        "fibonacci" | "fib" => Some(EstimationType::Fibonacci),
+        _ => None,
+    }
+}
+
+fn estimation_type_str(t: &EstimationType) -> &'static str {
+    match t {
+        EstimationType::TShirt => "tshirt",
+        EstimationType::Fibonacci => "fibonacci",
+    }
 }
 
 // ── .factory/profile.toml (spec §5) ──
@@ -1832,8 +1882,14 @@ fn resolve_profile(req: &CreateProjectReq, file: Option<FileProfile>) -> Profile
         lint_command: non_empty(&req.lint_command)
             .or_else(|| non_empty(&file.lint_command))
             .unwrap_or_default(),
-        budgets: factory_domain::BudgetConfig::for_size(Size::M),
+        budgets: factory_domain::BudgetConfig::for_size(5),
         model_policy: factory_domain::ModelPolicy::default(),
+        estimation_type: req
+            .estimation_type
+            .as_deref()
+            .and_then(parse_estimation_type)
+            .unwrap_or_default(),
+        git_subdir: req.git_subdir.clone().unwrap_or_default(),
     };
     if let Some(b) = file.budgets {
         if let Some(v) = b.default_steps.filter(|&v| v > 0) {
@@ -2270,7 +2326,7 @@ fn add_account_internal(state: &AppState, name: &str, endpoint: &str, api_key: &
     state.store.put_account(&meta).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     // Append to every tier chain (ordered fallback).
     for role in [AgentRole::Pm, AgentRole::Designer, AgentRole::Dev, AgentRole::Qa, AgentRole::DevOps, AgentRole::Hr] {
-        for size in [Size::S, Size::M, Size::L] {
+        for size in [2, 5, 13] {
             let tier = (role.clone(), size);
             let mut chain = state.pool.chain(&tier);
             if !chain.iter().any(|(aid, _)| aid == &id) {
@@ -2391,8 +2447,8 @@ async fn set_chain_ep(
     require_human(&state, &headers)?;
     let role = parse_role(&req.role)
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "role must be pm, designer, dev, qa, devops or hr"))?;
-    let size = Size::parse(&req.size)
-        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "size must be S, M or L"))?;
+    let size = factory_domain::parse_size(&req.size, EstimationType::Fibonacci)
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "size must be S/M/L or a Fibonacci number"))?;
     let chain: Vec<(String, String)> = req.chain.into_iter().map(|e| (e.account_id, e.model)).collect();
     for (aid, _) in &chain {
         if state.pool.get(aid).is_none() {
@@ -2629,12 +2685,20 @@ async fn ticket_page_data(state: &AppState, id: &str) -> Result<templates::Ticke
             },
         );
     }
+    let estimation_type = state
+        .store
+        .get_project(&ticket.project_id)
+        .ok()
+        .flatten()
+        .map(|p| p.profile.estimation_type)
+        .unwrap_or_default();
     Ok(templates::TicketPageData {
         questions: pm::frontier_questions(&ticket).into_iter().map(|q| templates::QuestionView {
             id: q.id, text: q.text, recommended: q.recommended, field: q.field,
         }).collect(),
         qa_criteria: qa_criteria_for(state, &ticket),
         ticket: ticket.clone(),
+        estimation_type,
         design_summary: design.as_ref().map(|d| d.summary.clone()).unwrap_or_default(),
         design_decisions: design.as_ref().map(|d| d.decisions.clone()).unwrap_or_default(),
         design_api_notes: design.as_ref().map(|d| d.api_notes.clone()).unwrap_or_default(),
@@ -2714,7 +2778,13 @@ async fn board_partial_ep(
         .and_then(|pid| shell.projects.iter().find(|p| p.id == pid))
         .map(|p| factory_domain::project_ref_prefix(&p.name))
         .unwrap_or_default();
-    Ok(Html(templates::board_partial(&tickets, &infos, &ref_prefix)))
+    let estimation_type = shell
+        .current_project_id
+        .as_deref()
+        .and_then(|pid| shell.projects.iter().find(|p| p.id == pid))
+        .map(|p| p.profile.estimation_type.clone())
+        .unwrap_or_default();
+    Ok(Html(templates::board_partial(&tickets, &infos, &ref_prefix, estimation_type)))
 }
 
 async fn ticket_page_ep(
@@ -2997,8 +3067,9 @@ async fn projects_page_ep(
     require_human(&state, &headers)?;
     let projects = state.store.list_projects().map_err(store_err)?;
     let agents = state.store.list_agents().map_err(store_err)?;
+    let lines = git_tracking_lines(&state, &projects);
     let shell = shell_context(&state, &headers);
-    Ok(Html(templates::projects_page(&projects, &agents, &shell)))
+    Ok(Html(templates::projects_page(&projects, &agents, &lines, &shell)))
 }
 
 // ─────────────────────── UI (HTMX form actions) ───────────────────────
@@ -3148,11 +3219,13 @@ async fn pm_chat_data_for_project(
         }
     };
     let draft = mine.map(|mut d| {
-        let project_name = projects
-            .iter()
-            .find(|p| p.id == d.ticket.project_id)
+        let project = projects.iter().find(|p| p.id == d.ticket.project_id);
+        let project_name = project
             .map(|p| p.name.clone())
             .unwrap_or_else(|| d.ticket.project_id.clone());
+        let estimation_type = project
+            .map(|p| p.profile.estimation_type.clone())
+            .unwrap_or_default();
         pm::refresh_checklist(&mut d.ticket);
         // Checklist met → preview swap, unless the human pressed Back
         // on the preview to keep chatting (forced_chat on the draft).
@@ -3161,6 +3234,7 @@ async fn pm_chat_data_for_project(
             id: d.ticket.id.clone(),
             ticket: d.ticket,
             project_name,
+            estimation_type,
             history: d.history,
             show_preview,
             forced_chat: d.forced_chat,
@@ -3255,7 +3329,7 @@ async fn apply_pm_improve(
     project_id: &str,
     agent_name: &str,
     instruction: &str,
-    size: Size,
+    size: u32,
 ) -> String {
     let agents: Vec<_> = state
         .store
@@ -3324,7 +3398,7 @@ async fn revise_agent_llm(
     state: &AppState,
     agent: &factory_domain::Agent,
     instruction: &str,
-    size: Size,
+    size: u32,
 ) -> Option<(String, Vec<String>)> {
     let current = state
         .store
@@ -3760,7 +3834,7 @@ async fn ui_pm_chat_message(
     // description = full message. The human never fills structured
     // fields — the PM derives them.
     let title = pm::title_from_message(&message);
-    let mut ticket = Ticket::new(Uuid::new_v4().to_string(), title, project_id.clone(), Size::M, Priority::Normal);
+    let mut ticket = Ticket::new(Uuid::new_v4().to_string(), title, project_id.clone(), 5, Priority::Normal);
     let description = if message.is_empty() { "[image attached]".to_string() } else { message.clone() };
     let _ = pm::apply_answer(&mut ticket, "q-description", &description);
     let mut history: Vec<state::ChatTurn> = match &image {
@@ -4318,6 +4392,8 @@ struct UiCreateProjectForm {
     image: Option<String>,
     test_command: Option<String>,
     lint_command: Option<String>,
+    estimation_type: Option<String>,
+    git_subdir: Option<String>,
 }
 
 async fn ui_create_project(
@@ -4332,11 +4408,11 @@ async fn ui_create_project(
         image: form.image,
         test_command: form.test_command,
         lint_command: form.lint_command,
+        estimation_type: form.estimation_type,
+        git_subdir: form.git_subdir,
     };
     create_project_internal(&state, &req)?;
-    let projects = state.store.list_projects().map_err(store_err)?;
-    let agents = state.store.list_agents().map_err(store_err)?;
-    Ok(Html(templates::projects_main(&projects, &agents)))
+    Ok(Html(projects_main_string(&state)?))
 }
 
 async fn ui_devops_project(
@@ -4353,9 +4429,7 @@ async fn ui_devops_project(
     if let Some(tid) = ticket_id {
         tokio::spawn(scheduler::run_devops_once(state.clone(), tid));
     }
-    let projects = state.store.list_projects().map_err(store_err)?;
-    let agents = state.store.list_agents().map_err(store_err)?;
-    Ok(Html(templates::projects_main(&projects, &agents)))
+    Ok(Html(projects_main_string(&state)?))
 }
 
 async fn ui_setup_team(
@@ -4368,15 +4442,186 @@ async fn ui_setup_team(
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "project not found"))?;
     ensure_project_team(&state, &p)?;
-    let projects = state.store.list_projects().map_err(store_err)?;
-    let agents = state.store.list_agents().map_err(store_err)?;
-    Ok(Html(templates::projects_main(&projects, &agents)))
+    Ok(Html(projects_main_string(&state)?))
 }
 
 #[derive(Deserialize)]
 struct ImportGitReq {
-    #[serde(default)]
-    spread: bool,
+    subdir: Option<String>,
+}
+
+fn load_project(state: &AppState, id: &str) -> Result<Project, ApiError> {
+    state
+        .store
+        .get_project(id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "project not found"))
+}
+
+/// The folder scope a git import/sync should scan: the explicit
+/// request value when non-blank, else the project's remembered
+/// scope, else the whole repo.
+fn effective_subdir(requested: Option<&str>, project: &Project) -> String {
+    match requested.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => project.profile.git_subdir.clone(),
+    }
+}
+
+/// An explicit folder scope on an import/sync becomes the project's
+/// remembered scope, so later Sync git runs don't need it repeated
+/// (and can never silently fall back to the whole repo).
+fn remember_scope(
+    state: &AppState,
+    project: &mut Project,
+    requested: Option<&str>,
+) -> Result<(), ApiError> {
+    let Some(s) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let normalized = crate::git_import::normalize_subdir(s)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    if project.profile.git_subdir == normalized {
+        return Ok(());
+    }
+    project.profile.git_subdir = normalized;
+    state
+        .store
+        .put_project(project)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// Remember the outcome of the latest git import/sync per project,
+/// rendered as the tracking line on its project card.
+fn record_git_sync(
+    state: &AppState,
+    project_id: &str,
+    summary: &crate::git_import::ImportSummary,
+) {
+    let value = json!({
+        "at": Utc::now().format("%Y-%m-%d %H:%M").to_string(),
+        "tickets_created": summary.tickets_created,
+        "commits": summary.commits,
+        "mapped": summary.mapped,
+        "notes_written": summary.notes_written,
+        "notes_failed": summary.notes_failed,
+        "clusters_skipped": summary.clusters_skipped,
+        "subdir": summary.subdir,
+    });
+    let _ = state.store.put_handoff(&format!("gitsync:{project_id}"), &value);
+}
+
+/// One-line git tracking summary per project for the Projects page:
+/// how many commits map to ticket refs, when it last synced, and
+/// how many ref notes are stamped in the repo.
+fn git_tracking_lines(
+    state: &AppState,
+    projects: &[Project],
+) -> std::collections::HashMap<String, String> {
+    let tickets = state.store.list_tickets().unwrap_or_default();
+    let mut lines = std::collections::HashMap::new();
+    for p in projects {
+        let prefix = factory_domain::project_ref_prefix(&p.name);
+        let max_number = tickets
+            .iter()
+            .filter(|t| t.project_id == p.id)
+            .map(|t| t.number)
+            .max()
+            .unwrap_or(0);
+        let range = if max_number > 0 && !prefix.is_empty() {
+            format!("{prefix}-1…{prefix}-{max_number}")
+        } else {
+            "no numbered tickets yet".to_string()
+        };
+        let line = match state
+            .store
+            .get_handoff(&format!("gitsync:{}", p.id))
+            .ok()
+            .flatten()
+        {
+            Some(v) => {
+                let mapped = v.get("mapped").and_then(|x| x.as_u64()).unwrap_or(0);
+                let at = v.get("at").and_then(|x| x.as_str()).unwrap_or("?");
+                let created = v
+                    .get("tickets_created")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let notes = v
+                    .get("notes_written")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let failed = v
+                    .get("notes_failed")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0);
+                let scope = v
+                    .get("subdir")
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(" · scope {s}"))
+                    .unwrap_or_default();
+                let notes_txt = if failed > 0 {
+                    format!(" · {notes} ref notes stamped in git ({failed} failed)")
+                } else if notes > 0 {
+                    format!(" · {notes} ref notes stamped in git")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "Git tracking: {mapped} commits mapped to {range} · last synced {at} \
+                     ({created} new tickets){notes_txt}{scope} · `git log --show-notes` shows each commit's ref."
+                )
+            }
+            None => format!(
+                "Git tracking: not synced yet ({range}). Sync git files tickets for \
+                 commits without one and stamps each commit with its ref as a git note."
+            ),
+        };
+        lines.insert(p.id.clone(), line);
+    }
+    lines
+}
+
+fn projects_main_string(state: &AppState) -> Result<String, ApiError> {
+    let projects = state.store.list_projects().map_err(store_err)?;
+    let agents = state.store.list_agents().map_err(store_err)?;
+    let lines = git_tracking_lines(state, &projects);
+    Ok(templates::projects_main(&projects, &agents, &lines))
+}
+
+/// Switch a project's estimation scheme and migrate its tickets:
+/// sizes already live on the shared numeric scale (canonical
+/// S=2/M=5/L=13), so migration snaps any off-scale value to the
+/// nearest Fibonacci number and persists the change.
+fn set_project_estimation(
+    state: &AppState,
+    project: &mut Project,
+    estimation_type: EstimationType,
+) -> Result<usize, ApiError> {
+    project.profile.estimation_type = estimation_type;
+    state
+        .store
+        .put_project(project)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut migrated = 0usize;
+    for mut t in state
+        .store
+        .list_tickets()
+        .map_err(store_err)?
+        .into_iter()
+        .filter(|t| t.project_id == project.id)
+    {
+        let snapped = factory_domain::snap_to_fibonacci_size(t.size);
+        if snapped != t.size {
+            t.size = snapped;
+            state
+                .store
+                .put_ticket(&t)
+                .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            migrated += 1;
+        }
+    }
+    Ok(migrated)
 }
 
 /// POST /api/projects/{id}/import-git — import the repo's git history
@@ -4388,19 +4633,123 @@ async fn import_git_ep(
     Json(req): Json<ImportGitReq>,
 ) -> Result<Json<crate::git_import::ImportSummary>, ApiError> {
     require_human(&state, &headers)?;
-    let p = state
-        .store
-        .get_project(&id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "project not found"))?;
-    let summary = crate::git_import::import_project_history(&state, &p, req.spread)
+    let mut p = load_project(&state, &id)?;
+    remember_scope(&state, &mut p, req.subdir.as_deref())?;
+    let subdir = effective_subdir(req.subdir.as_deref(), &p);
+    let summary = crate::git_import::import_project_history(&state, &p, &subdir)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    record_git_sync(&state, &id, &summary);
     Ok(Json(summary))
+}
+
+/// POST /api/projects/{id}/sync-git — re-scan the repo (the project's
+/// remembered folder scope unless overridden) and file tickets for
+/// every commit that doesn't have one yet, numbered next in
+/// sequence. Already-tracked commits keep their refs; their git
+/// notes are backfilled when missing.
+async fn sync_git_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<ImportGitReq>>,
+) -> Result<Json<crate::git_import::ImportSummary>, ApiError> {
+    require_human(&state, &headers)?;
+    let req = body.map(|Json(r)| r).unwrap_or(ImportGitReq { subdir: None });
+    let mut p = load_project(&state, &id)?;
+    remember_scope(&state, &mut p, req.subdir.as_deref())?;
+    let subdir = effective_subdir(req.subdir.as_deref(), &p);
+    let summary = crate::git_import::import_project_history(&state, &p, &subdir)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    record_git_sync(&state, &id, &summary);
+    Ok(Json(summary))
+}
+
+/// POST /api/projects/{id}/git-sync/forget — forget every git-import
+/// scope for this project (whole repo and folder scopes) plus the
+/// last-sync summary. Tickets stay; the next import starts clean and
+/// re-numbers from the highest existing ticket. Use after importing
+/// the wrong scope or to re-file history differently.
+async fn forget_git_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_human(&state, &headers)?;
+    let _ = load_project(&state, &id)?;
+    let mut cleared = 0usize;
+    for key in state
+        .store
+        .handoff_keys(&format!("gitimport:{id}"))
+        .map_err(store_err)?
+    {
+        state.store.delete_handoff(&key).map_err(store_err)?;
+        cleared += 1;
+    }
+    let _ = state.store.delete_handoff(&format!("gitsync:{id}"));
+    Ok(Json(json!({ "project_id": id, "scopes_forgotten": cleared })))
+}
+
+/// GET /api/projects/{id}/git-ref/{hash} — resolve a commit hash
+/// (full or ≥7-char prefix) to the ticket ref tracking it.
+async fn git_ref_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((id, hash)): Path<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    require_human(&state, &headers)?;
+    let p = load_project(&state, &id)?;
+    match crate::git_import::lookup_commit(&state, &p, &hash) {
+        Some(found) => Ok(Json(json!({
+            "hash": found.hash,
+            "ref": found.ref_label,
+            "ticket_id": found.ticket_id,
+            "title": found.title,
+            "ticket_url": if found.ticket_id.is_empty() {
+                String::new()
+            } else {
+                format!("/tickets/{}", found.ticket_id)
+            },
+        }))),
+        None => Err(err(
+            StatusCode::NOT_FOUND,
+            format!("no ticket tracks commit {hash} in this project (run Sync git)"),
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct SetEstimationReq {
+    estimation_type: String,
+}
+
+/// POST /api/projects/{id}/estimation — switch the project's
+/// estimation scheme ("tshirt" ⇄ "fibonacci"); tickets migrate to
+/// the shared numeric scale (S=2, M=5, L=13 canonical).
+async fn set_estimation_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<SetEstimationReq>,
+) -> Result<Json<Value>, ApiError> {
+    require_human(&state, &headers)?;
+    let estimation_type = parse_estimation_type(&req.estimation_type).ok_or_else(|| {
+        err(
+            StatusCode::BAD_REQUEST,
+            "estimation_type must be \"tshirt\" or \"fibonacci\"",
+        )
+    })?;
+    let mut p = load_project(&state, &id)?;
+    let migrated = set_project_estimation(&state, &mut p, estimation_type.clone())?;
+    Ok(Json(json!({
+        "project_id": id,
+        "estimation_type": estimation_type_str(&estimation_type),
+        "tickets_migrated": migrated,
+    })))
 }
 
 #[derive(Deserialize)]
 struct UiImportGitForm {
-    spread: Option<String>,
+    subdir: Option<String>,
 }
 
 async fn ui_import_git(
@@ -4410,13 +4759,12 @@ async fn ui_import_git(
     Form(form): Form<UiImportGitForm>,
 ) -> Result<(HeaderMap, Html<String>), ApiError> {
     require_human(&state, &headers)?;
-    let p = state
-        .store
-        .get_project(&id)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "project not found"))?;
-    let summary = crate::git_import::import_project_history(&state, &p, form.spread.is_some())
+    let mut p = load_project(&state, &id)?;
+    remember_scope(&state, &mut p, form.subdir.as_deref())?;
+    let subdir = effective_subdir(form.subdir.as_deref(), &p);
+    let summary = crate::git_import::import_project_history(&state, &p, &subdir)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    record_git_sync(&state, &id, &summary);
     let mut out = HeaderMap::new();
     // Land on the imported project's board: select it via the topbar
     // cookie and HTMX-redirect when anything actually arrived.
@@ -4430,9 +4778,57 @@ async fn ui_import_git(
             out.insert(axum::http::HeaderName::from_static("HX-Redirect"), loc);
         }
     }
-    let projects = state.store.list_projects().map_err(store_err)?;
-    let agents = state.store.list_agents().map_err(store_err)?;
-    Ok((out, Html(templates::projects_main(&projects, &agents))))
+    Ok((out, Html(projects_main_string(&state)?)))
+}
+
+#[derive(Deserialize)]
+struct UiSyncGitForm {
+    subdir: Option<String>,
+}
+
+/// POST /ui/projects/{id}/sync-git — the Sync git button: scan the
+/// project's remembered folder scope and file tickets for every
+/// commit without one (including commits other apps landed since).
+async fn ui_sync_git(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<UiSyncGitForm>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut p = load_project(&state, &id)?;
+    remember_scope(&state, &mut p, form.subdir.as_deref())?;
+    let subdir = effective_subdir(form.subdir.as_deref(), &p);
+    let summary = crate::git_import::import_project_history(&state, &p, &subdir)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    record_git_sync(&state, &id, &summary);
+    Ok(Html(projects_main_string(&state)?))
+}
+
+#[derive(Deserialize)]
+struct UiEstimationForm {
+    estimation_type: String,
+}
+
+/// POST /ui/projects/{id}/estimation — the per-project estimation
+/// switch (project card): flip T-shirt ⇄ Fibonacci, migrating the
+/// project's ticket sizes to the shared numeric scale.
+async fn ui_set_estimation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<UiEstimationForm>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let estimation_type = parse_estimation_type(&form.estimation_type).ok_or_else(|| {
+        err(
+            StatusCode::BAD_REQUEST,
+            "estimation_type must be tshirt or fibonacci",
+        )
+    })?;
+    let mut p = load_project(&state, &id)?;
+    set_project_estimation(&state, &mut p, estimation_type)?;
+    Ok(Html(projects_main_string(&state)?))
 }
 
 async fn prompts_fragment_html(state: &AppState) -> Result<Html<String>, ApiError> {
@@ -4471,6 +4867,8 @@ mod profile_file_tests {
             image: image.map(str::to_string),
             test_command: test.map(str::to_string),
             lint_command: lint.map(str::to_string),
+            estimation_type: None,
+            git_subdir: None,
         }
     }
 
@@ -4502,7 +4900,7 @@ mod profile_file_tests {
         let p = resolve_profile(&req(None, Some(""), None), None);
         assert_eq!(p.image, "localhost/agent-factory-base:v1");
         assert_eq!(p.test_command, "");
-        assert_eq!(p.budgets, factory_domain::BudgetConfig::for_size(Size::M));
+        assert_eq!(p.budgets, factory_domain::BudgetConfig::for_size(5));
     }
 
     #[test]
@@ -4551,6 +4949,8 @@ mod profile_file_tests {
             image: Some("localhost/agent-factory-rust:v1".into()),
             test_command: None,
             lint_command: None,
+            estimation_type: None,
+            git_subdir: None,
         };
         let p = create_project_internal(&state, &req).expect("create project");
         let agents = state.store.list_agents().unwrap();
@@ -4578,6 +4978,8 @@ mod profile_file_tests {
             image: Some("localhost/agent-factory-rust:v1".into()),
             test_command: None,
             lint_command: None,
+            estimation_type: None,
+            git_subdir: None,
         };
         let p2 = create_project_internal(&state, &req2).expect("second project");
         let agents2: Vec<Agent> = state
@@ -4967,7 +5369,7 @@ mod profile_file_tests {
         assert!(!res.status().is_success(), "over-budget note must fail, got {}", res.status());
 
         // Agent-curated remember/forget through a run token.
-        let ticket = Ticket::new("t-exp", "Learn something", &project_id, Size::M, Priority::Normal);
+        let ticket = Ticket::new("t-exp", "Learn something", &project_id, 5, Priority::Normal);
         store.put_ticket(&ticket).unwrap();
         let plain = crate::tokens::generate_token();
         let run = factory_domain::Run {
@@ -5339,7 +5741,7 @@ mod profile_file_tests {
         assert!(ticket.pm_checklist_met);
         // PM-estimated triage persisted (opening message says the customer is waiting -> High).
         assert_eq!(ticket.priority, Priority::High);
-        assert_eq!(ticket.size, Size::M);
+        assert_eq!(ticket.size, 5);
         // The grill seeded the ticket chat: opening message is history,
         // but the estimate is NOT narrated as a bubble — it lives on
         // the ticket fields (size/priority set above).
@@ -5401,7 +5803,7 @@ mod profile_file_tests {
             .as_str()
             .unwrap()
             .to_string();
-        let ticket = Ticket::new("t-chat", "Export button", &project_id, Size::M, Priority::Normal);
+        let ticket = Ticket::new("t-chat", "Export button", &project_id, 5, Priority::Normal);
         store.put_ticket(&ticket).unwrap();
 
         // Human re-triage on the ticket page (API here): PM estimate overridden.
@@ -5419,7 +5821,7 @@ mod profile_file_tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let t = store.get_ticket("t-chat").unwrap().expect("ticket");
-        assert_eq!(t.size, Size::L);
+        assert_eq!(t.size, 13);
         assert_eq!(t.priority, Priority::Urgent);
         let chat = store.chat_for_ticket("t-chat").unwrap();
         assert!(chat.iter().any(|m| m.text.contains("Re-triaged")), "re-triage must hit chat: {chat:?}");
@@ -5565,7 +5967,7 @@ mod profile_file_tests {
             .unwrap()
             .to_string();
 
-        let ticket = Ticket::new("t-del", "Junk ticket", &project_id, Size::S, Priority::Low);
+        let ticket = Ticket::new("t-del", "Junk ticket", &project_id, 2, Priority::Low);
         store.put_ticket(&ticket).unwrap();
         store
             .append_chat(&new_chat_message(

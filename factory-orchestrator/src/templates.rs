@@ -16,8 +16,8 @@
 use std::collections::HashMap;
 
 use factory_domain::{
-    Agent, AgentExperience, ChatMessage, DesignKind, PmLogKind, PmLogMessage, Priority, Project,
-    PromptVersion, RunEvent, Size, Stage, Ticket, EXPERIENCE_CHAR_BUDGET,
+    Agent, AgentExperience, ChatMessage, DesignKind, EstimationType, PmLogKind, PmLogMessage,
+    Priority, Project, PromptVersion, RunEvent, Stage, Ticket, EXPERIENCE_CHAR_BUDGET,
 };
 use factory_router::AccountView;
 
@@ -86,8 +86,7 @@ fieldset{border:1px solid var(--line-strong);border-radius:8px;margin:1rem 0;pad
 legend{font-weight:600;padding:0 .35rem}
 .radio-row label{display:inline-flex;align-items:center;gap:.35rem;font-weight:400;margin:.25rem 1rem .25rem 0;min-height:2.5rem}
 .radio-row input{width:auto;min-height:auto;accent-color:var(--accent)}
-.import-spread{display:inline-flex;align-items:center;gap:.35rem;font-weight:400;margin:0 .5rem 0 0;min-height:2.5rem}
-.import-spread input{width:auto;min-height:auto;accent-color:var(--accent)}
+.import-subdir{width:15rem;margin:0 .5rem 0 0}
 .tref{font-family:var(--font-mono);font-size:.8em;font-weight:600;color:var(--accent);letter-spacing:.02em}
 .ticket-desc{white-space:pre-wrap;overflow-wrap:anywhere}
 .board{display:grid;grid-template-columns:repeat(5,minmax(13rem,1fr));gap:.85rem;align-items:stretch;overflow-x:auto;flex:1;min-height:0;padding-bottom:.25rem}
@@ -406,11 +405,10 @@ pub fn stage_chip(stage: &Stage) -> String {
     format!(r##"<span class="{cls}"><span aria-hidden="true">{sym}</span> {label}</span>"##)
 }
 
-pub fn size_label(s: &Size) -> &'static str {
-    match s {
-        Size::S => "S",
-        Size::M => "M",
-        Size::L => "L",
+pub fn size_label(size: u32, estimation_type: EstimationType) -> String {
+    match estimation_type {
+        EstimationType::TShirt => factory_domain::fibonacci_to_tshirt(size).to_string(),
+        EstimationType::Fibonacci => size.to_string(),
     }
 }
 
@@ -440,7 +438,7 @@ pub struct CardInfo {
     pub paused: bool,
 }
 
-fn ticket_card(t: &Ticket, info: &CardInfo, ref_prefix: &str) -> String {
+fn ticket_card(t: &Ticket, info: &CardInfo, ref_prefix: &str, estimation_type: EstimationType) -> String {
     let mut extra = String::new();
     if t.stage.is_run_stage() {
         extra.push_str(&format!(r##"<p class="meta">{}</p>"##, esc(&info.run_label)));
@@ -481,7 +479,7 @@ fn ticket_card(t: &Ticket, info: &CardInfo, ref_prefix: &str) -> String {
         tref_html = tref_html,
         title = esc(&t.title),
         chip = stage_chip(&t.stage),
-        size = size_label(&t.size),
+        size = size_label(t.size, estimation_type.clone()),
         prio = priority_label(&t.priority),
         extra = extra,
     )
@@ -523,7 +521,7 @@ fn empty_column_hint(id: &str) -> &'static str {
     }
 }
 
-pub fn board_partial(tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>, ref_prefix: &str) -> String {
+pub fn board_partial(tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>, ref_prefix: &str, estimation_type: EstimationType) -> String {
     // outerHTML swap: the response re-renders the whole #board element.
     // (The default innerHTML swap nest a fresh #board inside the old one
     // on every refresh — a squeezed duplicate board box.)
@@ -539,7 +537,7 @@ pub fn board_partial(tickets: &[Ticket], infos: &std::collections::HashMap<Strin
         for t in &items {
             let empty = CardInfo { latest_event: String::new(), run_label: String::new(), blocked_reason: String::new(), paused: false };
             let info = infos.get(&t.id).unwrap_or(&empty);
-            html.push_str(&ticket_card(t, info, ref_prefix));
+            html.push_str(&ticket_card(t, info, ref_prefix, estimation_type.clone()));
         }
         html.push_str("</section>");
     }
@@ -600,10 +598,16 @@ pub fn board_page(tickets: &[Ticket], infos: &std::collections::HashMap<String, 
         .as_deref()
         .map(|pid| ref_prefix_for_project(shell, pid))
         .unwrap_or_default();
+    let estimation_type = shell
+        .current_project_id
+        .as_deref()
+        .and_then(|pid| shell.projects.iter().find(|p| p.id == pid))
+        .map(|p| p.profile.estimation_type.clone())
+        .unwrap_or_default();
     let body = format!(
         "<div class=\"board-wrap\"><div class=\"board-toolbar\"><h1 class=\"sr-only\">Board</h1></div>{setup}{board}</div>",
         setup = getting_started(setup),
-        board = board_partial(tickets, infos, &ref_prefix),
+        board = board_partial(tickets, infos, &ref_prefix, estimation_type),
     );
     page("Board", "/", "/", &body, shell)
 }
@@ -634,6 +638,7 @@ pub struct PmDraftView {
     pub id: String,
     pub ticket: Ticket,
     pub project_name: String,
+    pub estimation_type: EstimationType,
     pub history: Vec<crate::state::ChatTurn>,
     /// Checklist met and human hasn't pressed Back: render the ticket
     /// preview (Accept/Back) instead of the chat composer.
@@ -856,7 +861,7 @@ fn pm_draft_summary(d: &PmDraftView) -> String {
 <p><span class="chip">Project: {proj}</span> <span class="chip">Size {size}</span> <span class="chip">{prio}</span></p>"##,
         title = esc(&t.title),
         proj = esc(&d.project_name),
-        size = size_label(&t.size),
+        size = size_label(t.size, d.estimation_type.clone()),
         prio = priority_label(&t.priority),
     );
     if t.acceptance_criteria.is_empty() {
@@ -946,7 +951,7 @@ fn pm_draft_preview(d: &PmDraftView) -> String {
     s.push_str(&format!(
         r##"<p><span class="chip">Project: {}</span> <span class="chip">Size {}</span> <span class="chip">{}</span></p>"##,
         esc(&d.project_name),
-        size_label(&t.size),
+        size_label(t.size, d.estimation_type.clone()),
         priority_label(&t.priority),
     ));
     if !t.description.trim().is_empty() {
@@ -1036,6 +1041,7 @@ pub struct QuestionView {
 
 pub struct TicketPageData {
     pub ticket: Ticket,
+    pub estimation_type: EstimationType,
     pub design_summary: String,
     pub design_decisions: Vec<String>,
     pub design_api_notes: String,
@@ -1406,16 +1412,30 @@ fn chat_section(d: &TicketPageData) -> String {
 /// the human can override either here at any time (spec §4).
 fn triage_section(d: &TicketPageData) -> String {
     let t = &d.ticket;
-    let size_sel = |v: &Size| if &t.size == v { " selected" } else { "" };
+    let size_options: String = match d.estimation_type {
+        EstimationType::TShirt => [(2u32, "S — small"), (5, "M — medium"), (13, "L — large")]
+            .iter()
+            .map(|&(val, label)| {
+                let sel = if t.size == val { " selected" } else { "" };
+                format!(r##"<option value="{val}"{sel}>{label}</option>"##)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        EstimationType::Fibonacci => factory_domain::FIBONACCI_SCALE
+            .iter()
+            .map(|&n| {
+                let sel = if t.size == n { " selected" } else { "" };
+                format!(r##"<option value="{n}"{sel}>{n}</option>"##)
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
     let prio_sel = |v: &Priority| if &t.priority == v { " selected" } else { "" };
     format!(
         r##"<form class="triage-row" hx-post="/ui/tickets/{tid}/triage" hx-target="#ticket-main" hx-swap="outerHTML" aria-label="Ticket triage">
 <label for="triage-size">Size</label>
 <select id="triage-size" name="size">
-<option value="S"{ss}>S — small</option>
-<option value="M"{sm}>M — medium</option>
-<option value="L"{sl}>L — large</option>
-</select>
+{opts}</select>
 <label for="triage-priority">Priority</label>
 <select id="triage-priority" name="priority">
 <option value="Low"{pl}>Low</option>
@@ -1427,9 +1447,7 @@ fn triage_section(d: &TicketPageData) -> String {
 <span class="meta">PM-estimated — change any time.</span>
 </form>"##,
         tid = t.id,
-        ss = size_sel(&Size::S),
-        sm = size_sel(&Size::M),
-        sl = size_sel(&Size::L),
+        opts = size_options,
         pl = prio_sel(&Priority::Low),
         pn = prio_sel(&Priority::Normal),
         ph = prio_sel(&Priority::High),
@@ -1461,7 +1479,7 @@ pub fn ticket_main(d: &TicketPageData, ref_prefix: &str) -> String {
 </div>"##,
         title = esc(&t.title),
         chip = stage_chip(&t.stage),
-        size = size_label(&t.size),
+        size = size_label(t.size, d.estimation_type.clone()),
         prio = priority_label(&t.priority),
         tref_html = tref_html,
         proj = esc(&t.project_id),
@@ -1852,7 +1870,11 @@ fn team_complete(p: &Project, agents: &[Agent]) -> bool {
     team_counts(p, agents).iter().all(|(_, n)| *n > 0)
 }
 
-pub fn projects_main(projects: &[Project], agents: &[Agent]) -> String {
+pub fn projects_main(
+    projects: &[Project],
+    agents: &[Agent],
+    git_lines: &std::collections::HashMap<String, String>,
+) -> String {
     let mut cards = String::new();
     for p in projects {
         let counts = team_counts(p, agents);
@@ -1870,6 +1892,16 @@ pub fn projects_main(projects: &[Project], agents: &[Agent]) -> String {
                 id = p.id
             )
         };
+        let (est_t, est_f) = match p.profile.estimation_type {
+            EstimationType::TShirt => (" selected", ""),
+            EstimationType::Fibonacci => ("", " selected"),
+        };
+        let git_line = git_lines.get(&p.id).cloned().unwrap_or_default();
+        let git_line_html = if git_line.is_empty() {
+            String::new()
+        } else {
+            format!(r##"<p class="meta">{}</p>"##, esc(&git_line))
+        };
         cards.push_str(&format!(
             r##"<article class="card"><h3>{name}</h3>
 <p class="meta">Path: {path}</p>
@@ -1877,9 +1909,11 @@ pub fn projects_main(projects: &[Project], agents: &[Agent]) -> String {
 <p class="meta">Test: {test}</p>
 <p class="meta">Lint: {lint}</p>
 <p class="meta">{team}</p>
-<div class="actions">{setup_btn}<form hx-post="/ui/projects/{id}/devops" hx-target="#projects-main" hx-swap="outerHTML"><button id="btn-devops-{id}" type="submit">Run DevOps profiler</button></form><form hx-post="/ui/projects/{id}/import-git" hx-target="#projects-main" hx-swap="outerHTML"><label class="import-spread"><input type="checkbox" name="spread" value="on" checked> Spread recent work across the board</label><button type="submit" id="btn-import-git-{id}">Import git history</button></form></div>
+{git_line_html}
+<div class="actions">{setup_btn}<form hx-post="/ui/projects/{id}/devops" hx-target="#projects-main" hx-swap="outerHTML"><button id="btn-devops-{id}" type="submit">Run DevOps profiler</button></form><form hx-post="/ui/projects/{id}/import-git" hx-target="#projects-main" hx-swap="outerHTML"><label class="sr-only" for="import-subdir-{id}">Only import commits touching this folder (blank = remembered folder, else whole repo)</label><input class="import-subdir" id="import-subdir-{id}" name="subdir" type="text" autocomplete="off" placeholder="Only folder (blank = remembered/whole repo)"><button type="submit" id="btn-import-git-{id}">Import git history</button></form><form hx-post="/ui/projects/{id}/sync-git" hx-target="#projects-main" hx-swap="outerHTML"><input type="hidden" name="subdir" value=""><button type="submit" id="btn-sync-git-{id}">Sync git</button></form><form hx-post="/ui/projects/{id}/estimation" hx-target="#projects-main" hx-swap="outerHTML"><label class="sr-only" for="est-{id}">Estimation type for this project</label><select id="est-{id}" name="estimation_type"><option value="tshirt"{est_t}>T-shirt S/M/L</option><option value="fibonacci"{est_f}>Fibonacci 1–89</option></select><button type="submit" id="btn-est-{id}">Apply estimation</button></form></div>
 <p class="meta">DevOps profiler inspects the repo (on the project's latest ticket) and proposes profile changes for your confirmation. A committed <code>.factory/profile.toml</code> is loaded automatically at onboarding instead.</p>
-<p class="meta">Import git history reads this repo's log and files each stretch of work as a numbered ticket (LD-42-style refs from the project acronym; same-topic commits cluster into one, keeping the real commit dates). Commits already imported are skipped, so re-imports only add new work.</p>
+<p class="meta">Import git history reads this repo's log and files each stretch of work as a numbered ticket (LD-42-style refs from the project acronym; same-topic commits cluster into one, keeping the real commit dates). <strong>Sync git</strong> re-scans later (the remembered folder scope): every commit without a ticket gets one, numbered next — including commits other apps landed since. Tracked commits are skipped, and each one carries its ticket ref as a <strong>git note</strong> (<code>git log --show-notes</code>) — non-destructive, history is never rewritten. In a monorepo, name the app's folder to import just that part.</p>
+<p class="meta">Estimation: T-shirt (S=2, M=5, L=13) or fine-grained Fibonacci (1, 2, 3, 5, 8, 13, 21, 34, 55, 89). Switching migrates this project's ticket sizes to the shared numeric scale.</p>
 </article>"##,
             name = esc(&p.name),
             path = esc(&p.path),
@@ -1888,6 +1922,9 @@ pub fn projects_main(projects: &[Project], agents: &[Agent]) -> String {
             lint = esc(&p.profile.lint_command),
             team = team,
             setup_btn = setup_btn,
+            git_line_html = git_line_html,
+            est_t = est_t,
+            est_f = est_f,
             id = p.id,
         ));
     }
@@ -1913,6 +1950,13 @@ pub fn projects_main(projects: &[Project], agents: &[Agent]) -> String {
 <input id="pj-test" name="test_command" type="text" autocomplete="off">
 <label for="pj-lint">Lint command (blank = Auto from .factory/profile.toml)</label>
 <input id="pj-lint" name="lint_command" type="text" autocomplete="off">
+<label for="pj-est">Estimation type</label>
+<select id="pj-est" name="estimation_type">
+<option value="tshirt" selected>T-shirt (S/M/L)</option>
+<option value="fibonacci">Fibonacci (1, 2, 3, 5, 8, 13, 21, 34, 55, 89)</option>
+</select>
+<label for="pj-subdir">Git folder scope (monorepo app folder; blank = whole repo)</label>
+<input id="pj-subdir" name="git_subdir" type="text" autocomplete="off" placeholder="e.g. frontends/laws-diff">
 <button id="btn-add-project" class="primary" type="submit">Add project — and set up its team</button>
 </form></section>
 </div>"##,
@@ -1921,17 +1965,28 @@ pub fn projects_main(projects: &[Project], agents: &[Agent]) -> String {
     body
 }
 
-pub fn projects_page(projects: &[Project], agents: &[Agent], shell: &ShellContext) -> String {
-    page("Projects", "/projects", "/projects", &projects_main(projects, agents), shell)
+pub fn projects_page(
+    projects: &[Project],
+    agents: &[Agent],
+    git_lines: &std::collections::HashMap<String, String>,
+    shell: &ShellContext,
+) -> String {
+    page(
+        "Projects",
+        "/projects",
+        "/projects",
+        &projects_main(projects, agents, git_lines),
+        shell,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_domain::{Priority, Project, Profile, Size, Ticket, ModelPolicy, BudgetConfig};
+    use factory_domain::{Priority, Project, Profile, Ticket, ModelPolicy, BudgetConfig};
 
     fn fixture_ticket() -> Ticket {
-        let mut t = Ticket::new("t-1", "demo", "p-1", Size::S, Priority::Normal);
+        let mut t = Ticket::new("t-1", "demo", "p-1", 2, Priority::Normal);
         t.description = "demo ticket".into();
         t.constraints = "none".into();
         t.acceptance_criteria = vec!["it works".into()];
@@ -1948,8 +2003,10 @@ mod tests {
             profile: Profile {
                 image: "localhost/agent-factory-base:v1".into(),
                 test_command: String::new(), lint_command: String::new(),
-                budgets: BudgetConfig::for_size(Size::S),
+                budgets: BudgetConfig::for_size(2),
                 model_policy: ModelPolicy::default(),
+                estimation_type: EstimationType::TShirt,
+                git_subdir: String::new(),
             },
         };
         let t = fixture_ticket();
@@ -1964,6 +2021,7 @@ mod tests {
             pm_chat_page(&PmChatData { projects: vec![project.clone()], ..Default::default() }, &shell),
             ticket_page(&TicketPageData {
                 ticket: t,
+                estimation_type: EstimationType::TShirt,
                 design_summary: String::new(), design_decisions: Vec::new(),
                 design_api_notes: String::new(), design_visual_mock: String::new(),
                 design_version: 0, questions: Vec::new(), events: Vec::new(),
@@ -1976,7 +2034,7 @@ mod tests {
             }, &shell),
             agents_page(&[], &[], &std::collections::HashMap::new(), &[project.clone()], &shell),
             router_page(&[], &[], &[], (0, 0, 0.0), &shell),
-            projects_page(&[project.clone()], &[], &shell),
+            projects_page(&[project.clone()], &[], &std::collections::HashMap::new(), &shell),
             setup_page(None, &shell),
         ];
         for html in &pages {
@@ -2049,6 +2107,7 @@ mod tests {
                 id: "draft-1".into(),
                 ticket: fixture_ticket(),
                 project_name: "proj".into(),
+                estimation_type: EstimationType::TShirt,
                 history: vec![
                     crate::state::ChatTurn::Pm("What must not change (constraints)?".into()),
                     crate::state::ChatTurn::You("Nothing critical".into()),
@@ -2074,6 +2133,7 @@ mod tests {
                 id: "draft-2".into(),
                 ticket: ready_ticket.clone(),
                 project_name: "proj".into(),
+                estimation_type: EstimationType::TShirt,
                 history: vec![crate::state::ChatTurn::Pm("Done — here's the ticket.".into())],
                 show_preview: true,
                 forced_chat: false,
@@ -2091,6 +2151,7 @@ mod tests {
                 id: "draft-3".into(),
                 ticket: ready_ticket,
                 project_name: "proj".into(),
+                estimation_type: EstimationType::TShirt,
                 history: vec![crate::state::ChatTurn::Pm("What should I change?".into())],
                 show_preview: false,
                 forced_chat: true,
@@ -2134,8 +2195,9 @@ mod tests {
         assert!(!board.contains("Getting started"), "setup strip must hide when configured");
 
         // Projects page offers team setup until the roster exists.
-        assert!(projects_main(&[project.clone()], &[]).contains("Set up project team"), "team setup button missing");
-        assert!(projects_main(&[project], &[]).contains("Auto — .factory/profile.toml"), "image select must default to profile auto-load");
+        let no_lines = std::collections::HashMap::new();
+        assert!(projects_main(&[project.clone()], &[], &no_lines).contains("Set up project team"), "team setup button missing");
+        assert!(projects_main(&[project], &[], &no_lines).contains("Auto — .factory/profile.toml"), "image select must default to profile auto-load");
 
         // Agents page explains the built-in PM and the empty roster.
         let ag = agents_page(&[], &[], &std::collections::HashMap::new(), &[], &ShellContext::default());

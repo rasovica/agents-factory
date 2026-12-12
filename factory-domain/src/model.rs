@@ -5,20 +5,69 @@ use serde::{Deserialize, Serialize};
 
 use crate::budget::BudgetConfig;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Hash)]
-pub enum Size {
-    S,
-    M,
-    L,
+/// Per-project estimation scheme: coarse T-shirt sizes (S/M/L) or
+/// fine-grained Fibonacci numbers (1, 2, 3, 5, 8, 13, 21, 34, 55, 89).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EstimationType {
+    TShirt,
+    Fibonacci,
 }
 
-impl Size {
-    pub fn parse(s: &str) -> Option<Size> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "s" | "small" => Some(Size::S),
-            "m" | "medium" => Some(Size::M),
-            "l" | "large" => Some(Size::L),
-            _ => None,
+impl Default for EstimationType {
+    fn default() -> Self {
+        EstimationType::TShirt
+    }
+}
+
+/// Fibonacci size scale (fine-grained): 1, 2, 3, 5, 8, 13, 21, 34, 55, 89.
+pub const FIBONACCI_SCALE: &[u32] = &[1, 2, 3, 5, 8, 13, 21, 34, 55, 89];
+
+/// Map a T-shirt size to its canonical Fibonacci value (S=2, M=5, L=13).
+pub fn tshirt_to_fibonacci(s: &str) -> Option<u32> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "s" | "small" => Some(2),
+        "m" | "medium" => Some(5),
+        "l" | "large" => Some(13),
+        _ => None,
+    }
+}
+
+/// Inverse: nearest T-shirt label for a Fibonacci number.
+/// 1→S, 2→S, 3→M, 5→M, 8→M, 13→L, 21+→L.
+pub fn fibonacci_to_tshirt(n: u32) -> &'static str {
+    match n {
+        1 | 2 => "S",
+        3 | 5 | 8 => "M",
+        _ => "L",
+    }
+}
+
+/// Nearest Fibonacci scale value to `n` (used when migrating a
+/// project's tickets between estimation schemes).
+pub fn snap_to_fibonacci_size(n: u32) -> u32 {
+    FIBONACCI_SCALE
+        .iter()
+        .copied()
+        .min_by_key(|&v| (v as i64 - n as i64).unsigned_abs())
+        .unwrap_or(n)
+}
+
+/// Parse a size string according to the estimation type:
+/// - T-shirt: "S", "M", "L" (and "simple"/"small"/"medium"/"large")
+/// - Fibonacci: "1", "2", "3", "5", "8", "13", "21", "34", "55", "89"
+///   (also accepts T-shirt names as aliases for canonical values)
+pub fn parse_size(s: &str, estimation_type: EstimationType) -> Option<u32> {
+    match estimation_type {
+        EstimationType::TShirt => tshirt_to_fibonacci(s),
+        EstimationType::Fibonacci => {
+            // Accept numeric strings first
+            if let Ok(n) = s.trim().parse::<u32>() {
+                if FIBONACCI_SCALE.contains(&n) {
+                    return Some(n);
+                }
+            }
+            // Fall back to T-shirt aliases (canonical values)
+            tshirt_to_fibonacci(s)
         }
     }
 }
@@ -110,6 +159,31 @@ pub enum BoardColumn {
     Done,
 }
 
+/// Deserialize a ticket size from either storage era: the old
+/// T-shirt enum (`"S"`/`"M"`/`"L"`, as stored before sizes became
+/// numeric) or the current Fibonacci number. Missing → M (5).
+fn deserialize_size<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SizeRepr {
+        Number(u32),
+        Label(String),
+    }
+    match SizeRepr::deserialize(deserializer)? {
+        SizeRepr::Number(n) => Ok(n),
+        SizeRepr::Label(s) => tshirt_to_fibonacci(&s)
+            .or_else(|| s.trim().parse().ok())
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown ticket size '{s}'"))),
+    }
+}
+
+fn default_size() -> u32 {
+    5
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ticket {
     pub id: String,
@@ -120,7 +194,8 @@ pub struct Ticket {
     pub title: String,
     pub description: String,
     pub project_id: String,
-    pub size: Size,
+    #[serde(default = "default_size", deserialize_with = "deserialize_size")]
+    pub size: u32,
     pub priority: Priority,
     pub constraints: String,
     pub non_goals: String,
@@ -167,7 +242,7 @@ pub fn project_ref_prefix(name: &str) -> String {
 }
 
 impl Ticket {
-    pub fn new(id: impl Into<String>, title: impl Into<String>, project_id: impl Into<String>, size: Size, priority: Priority) -> Ticket {
+    pub fn new(id: impl Into<String>, title: impl Into<String>, project_id: impl Into<String>, size: u32, priority: Priority) -> Ticket {
         let now = Utc::now();
         Ticket {
             id: id.into(),
@@ -239,6 +314,13 @@ pub struct Profile {
     pub lint_command: String,
     pub budgets: BudgetConfig,
     pub model_policy: ModelPolicy,
+    #[serde(default)]
+    pub estimation_type: EstimationType,
+    /// Repo-relative folder scope for git import/sync ("" = whole
+    /// repo). Monorepos remember their app folder here so the Sync
+    /// git button only ever scans that app's commits.
+    #[serde(default)]
+    pub git_subdir: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -538,4 +620,62 @@ pub struct PromptVersion {
     /// existed deserializes as `None` (role-level).
     #[serde(default)]
     pub agent_id: Option<String>,
+}
+
+#[cfg(test)]
+mod estimation_tests {
+    use super::*;
+
+    #[test]
+    fn tshirt_and_fibonacci_share_one_numeric_scale() {
+        assert_eq!(tshirt_to_fibonacci("S"), Some(2));
+        assert_eq!(tshirt_to_fibonacci("m"), Some(5));
+        assert_eq!(tshirt_to_fibonacci("Large"), Some(13));
+        assert_eq!(tshirt_to_fibonacci("xl"), None);
+        assert_eq!(fibonacci_to_tshirt(1), "S");
+        assert_eq!(fibonacci_to_tshirt(8), "M");
+        assert_eq!(fibonacci_to_tshirt(89), "L");
+    }
+
+    #[test]
+    fn parse_size_follows_the_estimation_scheme() {
+        let t = EstimationType::TShirt;
+        let f = EstimationType::Fibonacci;
+        assert_eq!(parse_size("S", t.clone()), Some(2));
+        assert_eq!(parse_size("L", t.clone()), Some(13));
+        assert_eq!(parse_size("21", t.clone()), None, "21 is not a T-shirt size");
+        assert_eq!(parse_size("21", f.clone()), Some(21));
+        assert_eq!(parse_size(" 34 ", f.clone()), Some(34));
+        assert_eq!(parse_size("7", f.clone()), None, "off-scale number");
+        assert_eq!(parse_size("S", f), Some(2), "T-shirt aliases still resolve");
+    }
+
+    #[test]
+    fn switching_schemes_snaps_only_off_scale_sizes() {
+        for n in FIBONACCI_SCALE {
+            assert_eq!(snap_to_fibonacci_size(*n), *n, "on-scale values never move");
+        }
+        assert_eq!(snap_to_fibonacci_size(4), 3);
+        assert_eq!(snap_to_fibonacci_size(7), 8);
+        assert_eq!(snap_to_fibonacci_size(12), 13);
+        assert_eq!(snap_to_fibonacci_size(0), 1);
+        assert_eq!(snap_to_fibonacci_size(1000), 89);
+    }
+
+    #[test]
+    fn stored_tshirt_sizes_still_deserialize() {
+        let legacy = r#"{"id":"t1","title":"x","description":"","project_id":"p",
+            "size":"L","priority":"High","constraints":"","non_goals":"",
+            "acceptance_criteria":[],"stage":"Done","design_need":null,
+            "pm_checklist_met":true,"override_skip":null,
+            "created_at":"2026-10-05T14:42:22Z","updated_at":"2026-10-05T14:42:22Z"}"#;
+        let t: Ticket = serde_json::from_str(legacy).expect("legacy ticket");
+        assert_eq!(t.size, 13);
+        let modern = legacy.replace("\"size\":\"L\"", "\"size\":8");
+        let t: Ticket = serde_json::from_str(&modern).expect("numeric ticket");
+        assert_eq!(t.size, 8);
+        let bare = legacy.replace("\"size\":\"L\",", "");
+        let t: Ticket = serde_json::from_str(&bare).expect("missing size defaults to M");
+        assert_eq!(t.size, 5);
+    }
 }

@@ -4,14 +4,21 @@
 //! (same conventional type/scope, same day or so — the way a human
 //! would have filed the work) and files one ticket per cluster with
 //! the real commit dates. Imported commit hashes are remembered in
-//! the handoff store (`gitimport:{project_id}`) so re-imports only
-//! pick up commits that landed since.
+//! the handoff store (`gitimport:{project_id}`) so re-imports (the
+//! "Sync git" button) only pick up commits that landed since.
+//!
+//! Tracking is two-way and non-destructive: every imported commit
+//! gets a **git note** carrying its ticket ref (`LD-42`), written with
+//! `git notes add` — commit hashes, history and the working tree are
+//! never touched (notes live in `refs/notes/commits`). Noted commits
+//! count as tracked even if the factory store is wiped, and the
+//! commit→ref map is kept in the handoff store alongside the hashes.
 
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
 use chrono::{DateTime, Utc};
-use factory_domain::{DesignKind, Priority, Project, Size, Stage, Ticket};
+use factory_domain::{DesignKind, Priority, Project, Stage, Ticket};
 use serde::Serialize;
 
 use crate::state::AppState;
@@ -31,17 +38,28 @@ pub struct GitCommit {
     pub date: DateTime<Utc>,
     pub subject: String,
     pub body: String,
+    /// The commit's git note (`git log --show-notes`), e.g. "LD-42"
+    /// once the factory has tracked it. Empty when untracked.
+    pub notes: String,
     pub files: Vec<FileStat>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ImportSummary {
-    /// Total commits found in the repo history.
+    /// Total commits found in the repo history (in scope).
     pub commits: usize,
-    /// Tickets created by this import.
+    /// Tickets created by this import/sync.
     pub tickets_created: usize,
-    /// Clusters skipped because every commit was already imported.
+    /// Clusters skipped because every commit was already tracked.
     pub clusters_skipped: usize,
+    /// Total commits mapped to a ticket ref in this scope, all time.
+    pub mapped: usize,
+    /// Git notes written by this run (one per newly tracked commit).
+    pub notes_written: usize,
+    /// Git notes that failed to write (tracking still recorded here).
+    pub notes_failed: usize,
+    /// The folder scope this ran against ("" = whole repo).
+    pub subdir: String,
 }
 
 const KINDS: &[&str] = &[
@@ -189,25 +207,59 @@ fn parse_header_piece(piece: &str) -> Option<GitCommit> {
     if subject.is_empty() {
         return None;
     }
-    let body = fields.collect::<Vec<_>>().join("\u{1f}");
-    let body = body.trim_end_matches('\u{1f}').trim().to_string();
+    // Remaining fields: body…, notes, and the format's trailing
+    // separator. Pop the trailing separator, then the notes field.
+    let mut rest: Vec<&str> = fields.collect();
+    if rest.last() == Some(&"") {
+        rest.pop();
+    }
+    let notes = rest.pop().unwrap_or("").trim().to_string();
+    let body = rest.join("\u{1f}").trim().to_string();
     Some(GitCommit {
         hash: hash.to_string(),
         date,
         subject,
         body,
+        notes,
         files: Vec::new(),
     })
 }
 
-/// Read the full history of the repo at `path` (merges excluded).
-pub fn read_history(path: &str) -> Result<Vec<GitCommit>, String> {
-    let out = Command::new("git")
-        .args([
-            "-C", path, "log", "--no-merges",
-            "--format=%x1e%H%x1f%aI%x1f%s%x1f%b%x1f%x1eNUMSTAT%x1e",
-            "--numstat",
-        ])
+/// Clean an import folder scope: "" scopes to the whole repo,
+/// otherwise a repo-relative folder like "frontends/laws-diff"
+/// (monorepos import just their app). Rejects anything escaping
+/// the repo ("..").
+pub fn normalize_subdir(subdir: &str) -> Result<String, String> {
+    let mut s = subdir.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    let s = s.trim_matches('/').to_string();
+    if s.is_empty() {
+        return Ok(String::new());
+    }
+    if s.split('/').any(|seg| seg == "..") {
+        return Err(format!(
+            "invalid import folder '{subdir}': must be a folder inside the repo"
+        ));
+    }
+    Ok(s)
+}
+
+/// Read the history of the repo at `path` (merges excluded), scoped
+/// to `subdir` when non-empty (monorepo: only that app's commits).
+pub fn read_history(path: &str, subdir: &str) -> Result<Vec<GitCommit>, String> {
+    let subdir = normalize_subdir(subdir)?;
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-C", path, "log", "--no-merges", "--show-notes",
+        "--format=%x1e%H%x1f%aI%x1f%s%x1f%b%x1f%N%x1f%x1eNUMSTAT%x1e",
+        "--numstat",
+    ]);
+    if !subdir.is_empty() {
+        cmd.arg("--").arg(&subdir);
+    }
+    let out = cmd
         .output()
         .map_err(|e| format!("cannot run git in {path}: {e}"))?;
     if !out.status.success() {
@@ -243,19 +295,19 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
-fn ticket_size(nfiles: usize, ncommits: usize) -> Size {
+fn ticket_size(nfiles: usize, ncommits: usize) -> u32 {
     let mut size = if nfiles >= 12 {
-        Size::L
+        13
     } else if nfiles >= 5 {
-        Size::M
+        5
     } else {
-        Size::S
+        2
     };
     if ncommits >= 4 {
         size = match size {
-            Size::S => Size::M,
-            Size::M => Size::L,
-            Size::L => Size::L,
+            2 => 5,
+            5 => 13,
+            other => other,
         };
     }
     size
@@ -308,6 +360,13 @@ fn build_ticket(project_id: &str, cluster: &[&GitCommit], number: u64, ref_prefi
     if paths.len() > 12 {
         desc.push_str(&format!(" …and {} more", paths.len() - 12));
     }
+    if !ref_label.is_empty() {
+        desc.push_str(&format!(
+            "\n\nTracking: each commit above carries a git note reading \"{ref_label}\" \
+             (see it with `git log --show-notes`). Sync git re-scans the repo and \
+             files tickets for commits that have no ticket yet."
+        ));
+    }
 
     let mut t = Ticket::new(
         uuid::Uuid::new_v4().to_string(),
@@ -330,89 +389,257 @@ fn build_ticket(project_id: &str, cluster: &[&GitCommit], number: u64, ref_prefi
     t
 }
 
-/// When `spread` is set, park the most recent imported work across the
-/// board's live stages instead of everything landing in Done — the
-/// fastest way to see what a working board feels like.
-fn spread_stages(tickets: &mut [Ticket], clusters: &[Vec<usize>]) {
-    // tickets are in cluster order (oldest first); walk newest first.
-    let newest_first: Vec<usize> = (0..tickets.len()).rev().collect();
-    let slots = [
-        Stage::Intake,
-        Stage::DesignReview,
-        Stage::HumanReview,
-        Stage::Dev,
-        Stage::Qa,
-        Stage::NeedsGrilling,
-        Stage::FixLoop,
-    ];
-    for (slot, &idx) in slots.iter().zip(newest_first.iter()) {
-        tickets[idx].stage = *slot;
+/// Imported history is *done* work: every commit-derived ticket sits in
+/// Done so the board only shows what agents are actually doing. Older
+/// imports could park a few of them in live stages (an experiment that
+/// made the board look busy); those never had a run, so nothing will
+/// ever move them — put them back where history belongs.
+fn repair_imported_stages(state: &AppState, project: &Project) -> usize {
+    let mut repaired = 0usize;
+    for mut t in state.store.list_tickets().unwrap_or_default() {
+        if t.project_id != project.id
+            || t.stage == Stage::Done
+            || !t.description.starts_with("Ref ")
+            || !t.description.contains("imported from git history")
+        {
+            continue;
+        }
+        if !state.store.runs_for_ticket(&t.id).unwrap_or_default().is_empty() {
+            continue;
+        }
+        t.stage = Stage::Done;
+        t.updated_at = Utc::now();
+        if state.store.put_ticket(&t).is_ok() {
+            repaired += 1;
+        }
     }
-    // One or two older stretches still blocked, mid-history.
-    let n = tickets.len();
-    for frac in [0.45_f64, 0.70] {
-        let start = (n as f64 * frac) as usize;
-        for idx in start..(start + 40).min(n) {
-            if tickets[idx].stage == Stage::Done && (2..=6).contains(&clusters[idx].len()) {
-                tickets[idx].stage = Stage::Blocked;
-                break;
+    repaired
+}
+
+/// The tracking ref carried by a commit's git note, when the note's
+/// first line is exactly a ref like `LD-42` (1–4 uppercase letters,
+/// dash, number). Anything else is a human's own note — not ours.
+pub fn note_ref(notes: &str) -> Option<String> {
+    let first = notes.lines().next()?.trim();
+    let (head, num) = first.split_once('-')?;
+    if head.is_empty()
+        || head.len() > 4
+        || !head.chars().all(|c| c.is_ascii_uppercase())
+        || num.is_empty()
+        || !num.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(first.to_string())
+}
+
+/// Attach `ref_label` (e.g. "LD-42") to a commit as a git note.
+/// Non-destructive: notes live in `refs/notes/commits`, the commit,
+/// history and working tree are untouched. Best-effort — the factory
+/// store keeps the mapping even if this fails (e.g. no git identity).
+fn write_git_note(path: &str, hash: &str, ref_label: &str) -> bool {
+    Command::new("git")
+        .args(["-C", path, "notes", "add", "-f", "-m", ref_label, hash])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Stored tracking state for one import scope: the set of tracked
+/// commit hashes plus the commit→ref map. Parses both the current
+/// object form and the legacy plain hash-array form.
+fn parse_tracking(value: Option<serde_json::Value>) -> (HashSet<String>, HashMap<String, String>) {
+    let mut hashes: HashSet<String> = HashSet::new();
+    let mut refs: HashMap<String, String> = HashMap::new();
+    let Some(v) = value else { return (hashes, refs) };
+    if let Some(arr) = v.as_array() {
+        for h in arr.iter().filter_map(|x| x.as_str()) {
+            hashes.insert(h.to_string());
+        }
+    } else if let Some(obj) = v.as_object() {
+        if let Some(arr) = obj.get("hashes").and_then(|x| x.as_array()) {
+            for h in arr.iter().filter_map(|x| x.as_str()) {
+                hashes.insert(h.to_string());
+            }
+        }
+        if let Some(map) = obj.get("refs").and_then(|x| x.as_object()) {
+            for (h, r) in map {
+                if let Some(r) = r.as_str() {
+                    refs.insert(h.clone(), r.to_string());
+                    hashes.insert(h.clone());
+                }
             }
         }
     }
+    (hashes, refs)
 }
 
-/// Import `project`'s git history into tickets. Idempotent: clusters
-/// whose commits are all already imported are skipped.
+fn store_tracking(
+    state: &AppState,
+    key: &str,
+    imported: &HashSet<String>,
+    refs: &HashMap<String, String>,
+) -> Result<(), String> {
+    let hashes: Vec<serde_json::Value> = imported
+        .iter()
+        .map(|h| serde_json::Value::String(h.clone()))
+        .collect();
+    let refs_obj: serde_json::Map<String, serde_json::Value> = refs
+        .iter()
+        .map(|(h, r)| (h.clone(), serde_json::Value::String(r.clone())))
+        .collect();
+    let value = serde_json::json!({ "hashes": hashes, "refs": refs_obj });
+    state
+        .store
+        .put_handoff(key, &value)
+        .map_err(|e| format!("remembering imported commits: {e}"))
+}
+
+/// One commit→ticket resolution, for `GET /api/projects/{id}/git-ref/{hash}`.
+#[derive(Debug, Serialize)]
+pub struct CommitLookup {
+    pub hash: String,
+    pub ref_label: String,
+    pub ticket_id: String,
+    pub title: String,
+}
+
+/// Resolve a commit hash (full or ≥7-char prefix) to its ticket ref
+/// via the stored commit→ref map (whole-repo and profile scopes),
+/// falling back to scanning ticket descriptions.
+pub fn lookup_commit(state: &AppState, project: &Project, prefix: &str) -> Option<CommitLookup> {
+    let prefix = prefix.trim().to_ascii_lowercase();
+    if prefix.len() < 7 || !prefix.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut keys = vec![format!("gitimport:{}", project.id)];
+    if !project.profile.git_subdir.is_empty() {
+        if let Ok(sub) = normalize_subdir(&project.profile.git_subdir) {
+            if !sub.is_empty() {
+                keys.push(format!("gitimport:{}:{}", project.id, sub));
+            }
+        }
+    }
+    let mut refs: HashMap<String, String> = HashMap::new();
+    for k in &keys {
+        let (_, r) = parse_tracking(state.store.get_handoff(k).ok().flatten());
+        refs.extend(r);
+    }
+    let ref_prefix = factory_domain::project_ref_prefix(&project.name);
+    let tickets: Vec<Ticket> = state
+        .store
+        .list_tickets()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.project_id == project.id && t.number > 0)
+        .collect();
+    let resolve = |hash: String, ref_label: String| -> CommitLookup {
+        let t = tickets.iter().find(|t| t.ticket_ref(&ref_prefix) == ref_label);
+        CommitLookup {
+            hash,
+            ref_label,
+            ticket_id: t.map(|t| t.id.clone()).unwrap_or_default(),
+            title: t.map(|t| t.title.clone()).unwrap_or_default(),
+        }
+    };
+    if let Some((hash, r)) = refs.iter().find(|(h, _)| h.starts_with(&prefix)) {
+        return Some(resolve(hash.clone(), r.clone()));
+    }
+    tickets
+        .iter()
+        .find(|t| t.description.contains(&prefix))
+        .map(|t| resolve(prefix.clone(), t.ticket_ref(&ref_prefix)))
+}
+
+/// Import (or sync) `project`'s git history into tickets. Idempotent:
+/// commits already tracked — in this store or by a git note carrying
+/// a ref — never get a second ticket; only untracked commits in a
+/// cluster are filed, numbered next in the project's sequence.
 pub fn import_project_history(
     state: &AppState,
     project: &Project,
-    spread: bool,
+    subdir: &str,
 ) -> Result<ImportSummary, String> {
-    let mut commits = read_history(&project.path)?;
+    let subdir = normalize_subdir(subdir)?;
+    let mut commits = read_history(&project.path, &subdir)?;
     if commits.is_empty() {
-        return Err(format!("no commits found in {}", project.path));
+        return Err(format!(
+            "no commits found in {}{}",
+            project.path,
+            if subdir.is_empty() {
+                String::new()
+            } else {
+                format!(" under {subdir}")
+            }
+        ));
     }
     commits.sort_by_key(|c| c.date); // oldest first (stable)
 
-    let key = format!("gitimport:{}", project.id);
-    let mut imported: HashSet<String> = state
+    // Dedup is per scope: a whole-repo import and a folder import
+    // remember their commits separately.
+    let key = if subdir.is_empty() {
+        format!("gitimport:{}", project.id)
+    } else {
+        format!("gitimport:{}:{}", project.id, subdir)
+    };
+    let (mut imported, mut refs) =
+        parse_tracking(state.store.get_handoff(&key).ok().flatten());
+    // Git notes are the in-repo memory: a commit noted with a ref is
+    // tracked even if this store lost its copy (fresh DB, other
+    // checkout of the factory, …).
+    for c in &commits {
+        if let Some(r) = note_ref(&c.notes) {
+            imported.insert(c.hash.clone());
+            refs.entry(c.hash.clone()).or_insert(r);
+        }
+    }
+    let ref_prefix = factory_domain::project_ref_prefix(&project.name);
+    let project_tickets: Vec<Ticket> = state
         .store
-        .get_handoff(&key)
-        .ok()
-        .flatten()
-        .and_then(|v| v.as_array().cloned())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
+        .list_tickets()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.project_id == project.id)
+        .collect();
+    // Backfill refs for commits tracked before the commit→ref map
+    // existed: their tickets' descriptions list the short hashes.
+    if !ref_prefix.is_empty() {
+        for c in &commits {
+            if imported.contains(&c.hash) && !refs.contains_key(&c.hash) {
+                let short = &c.hash[..7.min(c.hash.len())];
+                if let Some(t) = project_tickets
+                    .iter()
+                    .find(|t| t.number > 0 && t.description.contains(short))
+                {
+                    refs.insert(c.hash.clone(), t.ticket_ref(&ref_prefix));
+                }
+            }
+        }
+    }
 
+    // Cluster the full history, then file tickets only for each
+    // cluster's still-untracked commits — a synced commit that joins
+    // an old cluster never steals the earlier commits' refs.
     let clusters = cluster_commits(&commits);
     let mut new_clusters: Vec<Vec<usize>> = Vec::new();
     let mut skipped = 0usize;
     for cl in &clusters {
-        if cl.iter().all(|&i| imported.contains(&commits[i].hash)) {
+        let untracked: Vec<usize> = cl
+            .iter()
+            .copied()
+            .filter(|&i| !imported.contains(&commits[i].hash))
+            .collect();
+        if untracked.is_empty() {
             skipped += 1;
         } else {
-            new_clusters.push(cl.clone());
+            new_clusters.push(untracked);
         }
     }
 
     // Number new tickets sequentially after the project's existing
     // ones, oldest cluster first — so refs read chronologically.
-    let ref_prefix = factory_domain::project_ref_prefix(&project.name);
-    let mut next_number = state
-        .store
-        .list_tickets()
-        .unwrap_or_default()
-        .iter()
-        .filter(|t| t.project_id == project.id)
-        .map(|t| t.number)
-        .max()
-        .unwrap_or(0)
-        + 1;
-    let mut tickets: Vec<Ticket> = new_clusters
+    let mut next_number = project_tickets.iter().map(|t| t.number).max().unwrap_or(0) + 1;
+    let tickets: Vec<Ticket> = new_clusters
         .iter()
         .map(|cl| {
             let refs: Vec<&GitCommit> = cl.iter().map(|&i| &commits[i]).collect();
@@ -421,9 +648,7 @@ pub fn import_project_history(
             t
         })
         .collect();
-    if spread && !tickets.is_empty() {
-        spread_stages(&mut tickets, &new_clusters);
-    }
+    repair_imported_stages(state, project);
 
     let created = tickets.len();
     for t in &tickets {
@@ -432,17 +657,40 @@ pub fn import_project_history(
             .put_ticket(t)
             .map_err(|e| format!("storing imported ticket {}: {e}", t.id))?;
     }
-    for cl in &new_clusters {
+    // Remember the mapping, then stamp every mapped commit that
+    // doesn't carry its ref note yet — new tickets' commits now, and
+    // older tracked commits on the first sync after this existed
+    // (non-destructive; failures don't lose factory-side tracking).
+    for (t, cl) in tickets.iter().zip(new_clusters.iter()) {
+        let ref_label = t.ticket_ref(&ref_prefix);
         for &i in cl {
             imported.insert(commits[i].hash.clone());
+            if !ref_label.is_empty() {
+                refs.insert(commits[i].hash.clone(), ref_label.clone());
+            }
         }
     }
-    let hashes: Vec<serde_json::Value> =
-        imported.iter().map(|h| serde_json::Value::String(h.clone())).collect();
-    state
-        .store
-        .put_handoff(&key, &serde_json::Value::Array(hashes))
-        .map_err(|e| format!("remembering imported commits: {e}"))?;
+    let mut notes_written = 0usize;
+    let mut notes_failed = 0usize;
+    for c in &commits {
+        if let Some(r) = refs.get(&c.hash) {
+            if note_ref(&c.notes).as_deref() != Some(r.as_str()) {
+                if write_git_note(&project.path, &c.hash, r) {
+                    notes_written += 1;
+                } else {
+                    notes_failed += 1;
+                }
+            }
+        }
+    }
+    store_tracking(state, &key, &imported, &refs)?;
+    // Remember the folder scope on the project so the Sync git
+    // button (and future imports) keep scanning the same app.
+    if project.profile.git_subdir != subdir {
+        let mut updated = project.clone();
+        updated.profile.git_subdir = subdir.clone();
+        let _ = state.store.put_project(&updated);
+    }
 
     if created > 0 {
         state.broadcast(
@@ -460,6 +708,10 @@ pub fn import_project_history(
         commits: commits.len(),
         tickets_created: created,
         clusters_skipped: skipped,
+        mapped: refs.len(),
+        notes_written,
+        notes_failed,
+        subdir,
     })
 }
 
@@ -475,6 +727,7 @@ mod tests {
                 + chrono::Duration::days(day),
             subject: subject.to_string(),
             body: String::new(),
+            notes: String::new(),
             files: Vec::new(),
         }
     }
@@ -500,15 +753,17 @@ mod tests {
     #[test]
     fn parse_history_fixture() {
         let out = concat!(
-            "\u{1e}aaaaaaa1111111\u{1f}2026-11-25T10:00:00+01:00\u{1f}fix(diff): header count\u{1f}body line one\nline two\u{1f}\u{1e}NUMSTAT\u{1e}",
+            "\u{1e}aaaaaaa1111111\u{1f}2026-11-25T10:00:00+01:00\u{1f}fix(diff): header count\u{1f}body line one\nline two\u{1f}LD-42\u{1f}\u{1e}NUMSTAT\u{1e}",
             "\n3\t1\tfrontends/laws-diff/src/app/page.tsx\n-\t-\tpublic/logo.png\n",
-            "\u{1e}bbbbbbb2222222\u{1f}2026-11-24T09:00:00+01:00\u{1f}feat: initial law page\u{1f}\u{1f}\u{1e}NUMSTAT\u{1e}",
+            "\u{1e}bbbbbbb2222222\u{1f}2026-11-24T09:00:00+01:00\u{1f}feat: initial law page\u{1f}\u{1f}\u{1f}\u{1e}NUMSTAT\u{1e}",
             "\n10\t0\tREADME.md\n",
         );
         let commits = parse_history_output(out);
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[0].subject, "fix(diff): header count");
         assert_eq!(commits[0].body, "body line one\nline two");
+        assert_eq!(commits[0].notes, "LD-42");
+        assert_eq!(commits[1].notes, "");
         assert_eq!(commits[0].files.len(), 2);
         assert_eq!(commits[0].files[0].path, "frontends/laws-diff/src/app/page.tsx");
         assert_eq!((commits[0].files[0].add, commits[0].files[0].del), (3, 1));
@@ -538,6 +793,27 @@ mod tests {
         assert_eq!(clean_title("Add Wolt addon"), "Add Wolt addon");
         let long = clean_title("feat: a very long subject line that keeps going and going and going past ninety five characters for sure yes indeed");
         assert!(long.chars().count() <= 96 && long.ends_with('…'));
+    }
+
+    #[test]
+    fn normalize_subdir_rules() {
+        assert_eq!(normalize_subdir("").unwrap(), "");
+        assert_eq!(normalize_subdir("frontends/laws-diff").unwrap(), "frontends/laws-diff");
+        assert_eq!(normalize_subdir("./frontends/laws-diff/").unwrap(), "frontends/laws-diff");
+        assert_eq!(normalize_subdir("frontends\\laws-diff").unwrap(), "frontends/laws-diff");
+        assert!(normalize_subdir("../outside").is_err());
+        assert!(normalize_subdir("a/../../b").is_err());
+    }
+
+    #[test]
+    fn note_ref_rules() {
+        assert_eq!(note_ref("LD-42").as_deref(), Some("LD-42"));
+        assert_eq!(note_ref("LD-42\nmore human text").as_deref(), Some("LD-42"));
+        assert_eq!(note_ref(""), None);
+        assert_eq!(note_ref("a human note"), None);
+        assert_eq!(note_ref("ld-42"), None);
+        assert_eq!(note_ref("TOOLONG-1"), None);
+        assert_eq!(note_ref("LD-x"), None);
     }
 
     #[test]

@@ -21,14 +21,14 @@ mod tests {
 
     #[test]
     fn ticket_new_starts_in_intake() {
-        let t = Ticket::new("t-1", "fix bug", "proj-a", Size::M, Priority::Normal);
+        let t = Ticket::new("t-1", "fix bug", "proj-a", 5, Priority::Normal);
         assert_eq!(t.stage, Stage::Intake);
         assert!(!t.can_handoff());
     }
 
     #[test]
     fn can_handoff_requires_checklist() {
-        let mut t = Ticket::new("t-1", "fix bug", "proj-a", Size::M, Priority::Normal);
+        let mut t = Ticket::new("t-1", "fix bug", "proj-a", 5, Priority::Normal);
         t.acceptance_criteria.push("build passes".into());
         t.constraints = "no breaking changes".into();
         assert!(!t.can_handoff());
@@ -38,8 +38,8 @@ mod tests {
 
     #[test]
     fn budget_for_size_differs() {
-        let s = BudgetConfig::for_size(Size::S);
-        let l = BudgetConfig::for_size(Size::L);
+        let s = BudgetConfig::for_size(2);
+        let l = BudgetConfig::for_size(13);
         assert!(l.default_steps > s.default_steps);
         assert!(l.default_tokens > s.default_tokens);
         assert!(l.max_fix_rounds >= s.max_fix_rounds);

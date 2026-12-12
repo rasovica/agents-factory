@@ -20,7 +20,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use factory_domain::{AgentRole, DesignKind, Priority, Size, Stage, Ticket};
+use factory_domain::{AgentRole, DesignKind, Priority, Stage, Ticket};
 
 /// The PM's own triage call for a new ticket: the human never estimates
 /// size/priority on a form — the PM reads the title/description (plus an
@@ -28,7 +28,7 @@ use factory_domain::{AgentRole, DesignKind, Priority, Size, Stage, Ticket};
 /// number on it. The human can re-triage on the ticket page afterwards.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Estimate {
-    pub size: Size,
+    pub size: u32,
     pub priority: Priority,
     /// One-sentence justification, shown to the human in the PM chat.
     pub why: String,
@@ -55,15 +55,15 @@ pub fn estimate(ticket: &Ticket, project_tickets: &[Ticket], hint: &str) -> Esti
     let desc_len = ticket.description.chars().count();
     let n_criteria = ticket.acceptance_criteria.len();
     let (size, size_why) = if large_words.iter().any(|w| hay.contains(w)) {
-        (Size::L, "the wording sounds like multi-area work")
+        (13, "the wording sounds like multi-area work")
     } else if small_words.iter().any(|w| hay.contains(w)) && n_criteria < 4 {
-        (Size::S, "it reads like a small, contained change")
+        (2, "it reads like a small, contained change")
     } else if desc_len > 600 || n_criteria >= 5 {
-        (Size::L, "the brief is detailed enough that this is probably several steps")
+        (13, "the brief is detailed enough that this is probably several steps")
     } else if desc_len > 80 || n_criteria >= 2 {
-        (Size::M, "it looks like a normal, contained change")
+        (5, "it looks like a normal, contained change")
     } else {
-        (Size::M, "nothing suggests it's tiny or huge yet — M is the safe middle")
+        (5, "nothing suggests it's tiny or huge yet — 5 is the safe middle")
     };
 
     // ── priority ──
@@ -93,7 +93,7 @@ pub fn estimate(ticket: &Ticket, project_tickets: &[Ticket], hint: &str) -> Esti
         (Priority::Normal, "nothing suggests it should jump the queue")
     };
 
-    let why = format!("I'll call it size {size:?}, priority {priority:?}: {size_why}, and {prio_why}.");
+    let why = format!("I'll call it size {size}, priority {priority:?}: {size_why}, and {prio_why}.");
     Estimate { size, priority, why }
 }
 
@@ -414,7 +414,7 @@ Omit fields you are not setting this turn. Keep \"text\" short and natural."
 /// the checklist still needs and what is already captured.
 pub fn draft_state_summary(ticket: &Ticket) -> String {
     let mut s = format!(
-        "Draft ticket state — title: \"{}\". Size {:?}, priority {:?}. Checklist met: {}.",
+        "Draft ticket state — title: \"{}\". Size {}, priority {:?}. Checklist met: {}.",
         ticket.title, ticket.size, ticket.priority, ticket.can_handoff()
     );
     if ticket.acceptance_criteria.is_empty() {
@@ -613,10 +613,10 @@ pub fn apply_reply(ticket: &mut Ticket, reply: &PmReply) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_domain::{Priority, Size};
+    use factory_domain::Priority;
 
     fn draft() -> Ticket {
-        Ticket::new("t-1", "Add export button", "proj-a", Size::M, Priority::Normal)
+        Ticket::new("t-1", "Add export button", "proj-a", 5, Priority::Normal)
     }
 
     #[test]
@@ -686,19 +686,19 @@ mod tests {
         // The human never estimates: vague brief -> safe M/Normal.
         let mut t = draft();
         let e = estimate(&t, &[], "");
-        assert_eq!(e.size, Size::M);
+        assert_eq!(e.size, 5);
         assert_eq!(e.priority, Priority::Normal);
-        assert!(e.why.contains("size M"), "why must name the call: {}", e.why);
+        assert!(e.why.contains("size 5"), "why must name the call: {}", e.why);
 
         // Tiny wording -> S.
         t.title = "Fix typo in footer label".into();
         let e = estimate(&t, &[], "");
-        assert_eq!(e.size, Size::S, "{e:?}");
+        assert_eq!(e.size, 2, "{e:?}");
 
         // Big wording -> L.
         t.title = "Redesign the whole app".into();
         let e = estimate(&t, &[], "");
-        assert_eq!(e.size, Size::L, "{e:?}");
+        assert_eq!(e.size, 13, "{e:?}");
 
         // Hint moves priority, not the human's form fields.
         t.title = "Add export button".into();

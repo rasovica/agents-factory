@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-use factory_domain::{AccountHealth, AgentRole, Size};
+use factory_domain::{AccountHealth, AgentRole};
 
 /// One upstream account/endpoint known to the router.
 #[derive(Clone, Debug)]
@@ -65,7 +65,7 @@ pub struct AccountView {
 }
 
 /// Ordered fallback chain key: (role, size).
-pub type TierKey = (AgentRole, Size);
+pub type TierKey = (AgentRole, u32);
 
 pub struct Pool {
     accounts: Mutex<HashMap<String, PoolAccount>>,
@@ -201,7 +201,7 @@ mod tests {
     }
 
     fn tier() -> TierKey {
-        (AgentRole::Dev, Size::M)
+        (AgentRole::Dev, 5)
     }
 
     #[test]

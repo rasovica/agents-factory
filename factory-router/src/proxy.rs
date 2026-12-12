@@ -11,7 +11,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use serde_json::{json, Value};
 
-use factory_domain::{secrets, AgentRole, RunTokenInfo, Size, UsageRecord};
+use factory_domain::{secrets, AgentRole, RunTokenInfo, UsageRecord};
 
 use crate::ledger::Ledger;
 use crate::pool::{Pool, TierKey};
@@ -70,7 +70,7 @@ impl Router {
     pub async fn chat_completions(
         &self,
         token: &RunTokenInfo,
-        size: Size,
+        size: u32,
         mut body: Value,
     ) -> Result<Value, RouterError> {
         // Secret scan of everything that would leave the host.
@@ -242,11 +242,11 @@ mod tests {
         let (url, count, _bodies) = start_mock(200, "{}".into());
         let pool = Arc::new(Pool::new());
         pool.add_account(PoolAccount::new("a1", "mock", &url, "k"));
-        pool.set_chain((AgentRole::Dev, Size::M), vec![("a1".into(), "m1".into())]);
+        pool.set_chain((AgentRole::Dev, 5), vec![("a1".into(), "m1".into())]);
         let router = Router::new(pool, Arc::new(Ledger::new()));
 
         let err = router
-            .chat_completions(&token(), Size::M, chat_body("api_key = \"sk-1234567890abcdefghijklmnopqrst\""))
+            .chat_completions(&token(), 5, chat_body("api_key = \"sk-1234567890abcdefghijklmnopqrst\""))
             .await
             .unwrap_err();
         assert!(matches!(err, RouterError::SecretBlocked));
@@ -268,13 +268,13 @@ mod tests {
         pool.add_account(PoolAccount::new("bad", "bad", &bad_url, "k1"));
         pool.add_account(PoolAccount::new("good", "good", &good_url, "k2"));
         pool.set_chain(
-            (AgentRole::Dev, Size::M),
+            (AgentRole::Dev, 5),
             vec![("bad".into(), "m-bad".into()), ("good".into(), "m-good".into())],
         );
         let ledger = Arc::new(Ledger::new());
         let router = Router::new(pool, ledger.clone());
 
-        let resp = router.chat_completions(&token(), Size::M, chat_body("hello")).await.unwrap();
+        let resp = router.chat_completions(&token(), 5, chat_body("hello")).await.unwrap();
         assert_eq!(resp["choices"][0]["message"]["content"], "hi");
         assert_eq!(good_count.load(Ordering::SeqCst), 1);
         let recs = ledger.for_run("run-1");
