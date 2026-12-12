@@ -113,6 +113,10 @@ pub enum BoardColumn {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ticket {
     pub id: String,
+    /// Per-project sequential number forming the human tracking ref
+    /// (`LD-42`); 0 = not yet assigned (tickets from before refs existed).
+    #[serde(default)]
+    pub number: u64,
     pub title: String,
     pub description: String,
     pub project_id: String,
@@ -129,11 +133,45 @@ pub struct Ticket {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Jira-style key prefix for a project, from its acronym: the first
+/// letter of each word of the name ("Laws Diff" -> "LD",
+/// "agent-factory" -> "AF"); a lone word contributes its first two
+/// letters ("NewAge" -> "NE"). Empty when the name has no usable
+/// letters — or is really a bare id that fell through as a name.
+pub fn project_ref_prefix(name: &str) -> String {
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let Some(first) = words.first() else {
+        return String::new();
+    };
+    if first.len() >= 8 && first.chars().all(|c| c.is_ascii_hexdigit()) {
+        return String::new();
+    }
+    if words.len() == 1 {
+        let mut s: String = first.chars().take(2).collect();
+        s.make_ascii_uppercase();
+        return s;
+    }
+    let mut s = String::new();
+    for w in &words {
+        if s.len() >= 4 {
+            break;
+        }
+        if let Some(c) = w.chars().next() {
+            s.push(c.to_ascii_uppercase());
+        }
+    }
+    s
+}
+
 impl Ticket {
     pub fn new(id: impl Into<String>, title: impl Into<String>, project_id: impl Into<String>, size: Size, priority: Priority) -> Ticket {
         let now = Utc::now();
         Ticket {
             id: id.into(),
+            number: 0,
             title: title.into(),
             description: String::new(),
             project_id: project_id.into(),
@@ -148,6 +186,15 @@ impl Ticket {
             override_skip: None,
             created_at: now,
             updated_at: now,
+        }
+    }
+
+    /// Human tracking ref, e.g. "LD-42"; empty until numbered.
+    pub fn ticket_ref(&self, prefix: &str) -> String {
+        if self.number == 0 || prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{prefix}-{}", self.number)
         }
     }
 

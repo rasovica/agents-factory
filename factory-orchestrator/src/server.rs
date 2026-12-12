@@ -448,6 +448,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/projects", post(create_project).get(list_projects))
         .route("/api/projects/{id}/profile/confirm", post(confirm_profile_ep))
         .route("/api/projects/{id}/setup-team", post(setup_team_ep))
+        .route("/api/projects/{id}/import-git", post(import_git_ep))
         .route("/api/projects/{id}/pm-log", get(list_pm_log_ep))
         .route("/api/projects/{id}", delete(delete_project_ep))
         .route("/api/agents", post(create_agent).get(list_agents_ep))
@@ -514,6 +515,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/ui/projects", post(ui_create_project))
         .route("/ui/projects/{id}/devops", post(ui_devops_project))
         .route("/ui/projects/{id}/setup-team", post(ui_setup_team))
+        .route("/ui/projects/{id}/import-git", post(ui_import_git))
         .route("/ui/prompts/{id}/approve", post(ui_approve_prompt))
         .route("/ui/prompts/{id}/rollback", post(ui_rollback_prompt))
         .route("/ui/prompts/{agent_id}/edit", post(ui_edit_agent_prompt))
@@ -714,6 +716,7 @@ async fn sse_events(State(state): State<AppState>) -> Sse<impl futures_util::Str
 pub async fn serve(state: AppState) -> Result<(), Box<dyn std::error::Error>> {
     state.config.check_bind_safety()?;
     seed_prompts_and_skills(&state.store);
+    backfill_ticket_numbers(&state);
     let app = build_app(state.clone());
     scheduler::spawn_scheduler(state.clone()).await;
     let listener = tokio::net::TcpListener::bind(state.config.bind).await?;
@@ -1062,6 +1065,7 @@ fn create_ticket_internal(state: &AppState, req: &CreateTicketReq) -> Result<Tic
         _ => Priority::Normal,
     };
     let mut t = Ticket::new(Uuid::new_v4().to_string(), req.title.clone(), req.project_id.clone(), size, priority);
+    assign_ticket_number(state, &mut t);
     if let Some(d) = &req.description {
         t.description = d.clone();
     }
@@ -1078,6 +1082,51 @@ fn create_ticket_internal(state: &AppState, req: &CreateTicketReq) -> Result<Tic
     state.store.put_ticket(&t).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     state.broadcast(&t.id, "", "ticket created", true);
     Ok(t)
+}
+
+/// Next free per-project ticket number (refs are 1-based per project).
+fn next_ticket_number(state: &AppState, project_id: &str) -> u64 {
+    state
+        .store
+        .list_tickets()
+        .unwrap_or_default()
+        .iter()
+        .filter(|t| t.project_id == project_id)
+        .map(|t| t.number)
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+/// Stamp the next per-project number on a ticket being persisted for
+/// the first time (no-op when already numbered).
+fn assign_ticket_number(state: &AppState, t: &mut Ticket) {
+    if t.number == 0 {
+        t.number = next_ticket_number(state, &t.project_id);
+    }
+}
+
+/// One-time backfill (serve startup): number any pre-ref tickets per
+/// project in creation order, continuing after existing numbers.
+fn backfill_ticket_numbers(state: &AppState) {
+    let mut tickets = match state.store.list_tickets() {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    tickets.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    let mut next: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for t in &tickets {
+        let e = next.entry(t.project_id.clone()).or_insert(0);
+        *e = (*e).max(t.number);
+    }
+    for t in &mut tickets {
+        if t.number == 0 {
+            let e = next.entry(t.project_id.clone()).or_insert(0);
+            *e += 1;
+            t.number = *e;
+            let _ = state.store.put_ticket(t);
+        }
+    }
 }
 
 async fn create_ticket(
@@ -2659,7 +2708,13 @@ async fn board_partial_ep(
         tickets.retain(|t| &t.project_id == pid);
     }
     let infos = card_infos(&state, &tickets).await;
-    Ok(Html(templates::board_partial(&tickets, &infos)))
+    let ref_prefix = shell
+        .current_project_id
+        .as_deref()
+        .and_then(|pid| shell.projects.iter().find(|p| p.id == pid))
+        .map(|p| factory_domain::project_ref_prefix(&p.name))
+        .unwrap_or_default();
+    Ok(Html(templates::board_partial(&tickets, &infos, &ref_prefix)))
 }
 
 async fn ticket_page_ep(
@@ -2950,7 +3005,14 @@ async fn projects_page_ep(
 
 async fn ticket_main_html(state: &AppState, id: &str) -> Result<Html<String>, ApiError> {
     let data = ticket_page_data(state, id).await?;
-    Ok(Html(templates::ticket_main(&data)))
+    let ref_prefix = state
+        .store
+        .get_project(&data.ticket.project_id)
+        .ok()
+        .flatten()
+        .map(|p| factory_domain::project_ref_prefix(&p.name))
+        .unwrap_or_default();
+    Ok(Html(templates::ticket_main(&data, &ref_prefix)))
 }
 
 async fn router_main_html(state: &AppState) -> Html<String> {
@@ -3768,6 +3830,7 @@ async fn finalize_pm_draft(state: &AppState, id: &str) -> Result<Ticket, ApiErro
         }
     };
     pm::refresh_checklist(&mut ticket);
+    assign_ticket_number(state, &mut ticket);
     if !ticket.can_handoff() {
         return Err(err(
             StatusCode::CONFLICT,
@@ -4308,6 +4371,68 @@ async fn ui_setup_team(
     let projects = state.store.list_projects().map_err(store_err)?;
     let agents = state.store.list_agents().map_err(store_err)?;
     Ok(Html(templates::projects_main(&projects, &agents)))
+}
+
+#[derive(Deserialize)]
+struct ImportGitReq {
+    #[serde(default)]
+    spread: bool,
+}
+
+/// POST /api/projects/{id}/import-git — import the repo's git history
+/// as tickets (clustered, dated, numbered; reruns only add new work).
+async fn import_git_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ImportGitReq>,
+) -> Result<Json<crate::git_import::ImportSummary>, ApiError> {
+    require_human(&state, &headers)?;
+    let p = state
+        .store
+        .get_project(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "project not found"))?;
+    let summary = crate::git_import::import_project_history(&state, &p, req.spread)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(summary))
+}
+
+#[derive(Deserialize)]
+struct UiImportGitForm {
+    spread: Option<String>,
+}
+
+async fn ui_import_git(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<UiImportGitForm>,
+) -> Result<(HeaderMap, Html<String>), ApiError> {
+    require_human(&state, &headers)?;
+    let p = state
+        .store
+        .get_project(&id)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "project not found"))?;
+    let summary = crate::git_import::import_project_history(&state, &p, form.spread.is_some())
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let mut out = HeaderMap::new();
+    // Land on the imported project's board: select it via the topbar
+    // cookie and HTMX-redirect when anything actually arrived.
+    if let Ok(cookie) =
+        HeaderValue::from_str(&format!("{PROJECT_COOKIE}={id}; Path=/; SameSite=Lax"))
+    {
+        out.insert(axum::http::header::SET_COOKIE, cookie);
+    }
+    if summary.tickets_created > 0 {
+        if let Ok(loc) = HeaderValue::from_str("/") {
+            out.insert(axum::http::HeaderName::from_static("HX-Redirect"), loc);
+        }
+    }
+    let projects = state.store.list_projects().map_err(store_err)?;
+    let agents = state.store.list_agents().map_err(store_err)?;
+    Ok((out, Html(templates::projects_main(&projects, &agents))))
 }
 
 async fn prompts_fragment_html(state: &AppState) -> Result<Html<String>, ApiError> {

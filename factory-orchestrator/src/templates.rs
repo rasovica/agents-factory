@@ -86,6 +86,10 @@ fieldset{border:1px solid var(--line-strong);border-radius:8px;margin:1rem 0;pad
 legend{font-weight:600;padding:0 .35rem}
 .radio-row label{display:inline-flex;align-items:center;gap:.35rem;font-weight:400;margin:.25rem 1rem .25rem 0;min-height:2.5rem}
 .radio-row input{width:auto;min-height:auto;accent-color:var(--accent)}
+.import-spread{display:inline-flex;align-items:center;gap:.35rem;font-weight:400;margin:0 .5rem 0 0;min-height:2.5rem}
+.import-spread input{width:auto;min-height:auto;accent-color:var(--accent)}
+.tref{font-family:var(--font-mono);font-size:.8em;font-weight:600;color:var(--accent);letter-spacing:.02em}
+.ticket-desc{white-space:pre-wrap;overflow-wrap:anywhere}
 .board{display:grid;grid-template-columns:repeat(5,minmax(13rem,1fr));gap:.85rem;align-items:stretch;overflow-x:auto;flex:1;min-height:0;padding-bottom:.25rem}
 .setup{border:1px solid var(--line-strong);border-left:3px solid var(--accent);background:var(--panel);border-radius:8px;padding:.85rem 1.1rem;margin:0}
 .setup ol{margin:.35rem 0}
@@ -303,6 +307,16 @@ pub struct ShellContext {
     pub current_project_id: Option<String>,
 }
 
+/// Acronym ref prefix ("LD") for one project in the shell, "" when unknown.
+pub fn ref_prefix_for_project(shell: &ShellContext, project_id: &str) -> String {
+    shell
+        .projects
+        .iter()
+        .find(|p| p.id == project_id)
+        .map(|p| factory_domain::project_ref_prefix(&p.name))
+        .unwrap_or_default()
+}
+
 fn project_picker(shell: &ShellContext, next: &str) -> String {
     if shell.projects.is_empty() {
         return String::new();
@@ -426,7 +440,7 @@ pub struct CardInfo {
     pub paused: bool,
 }
 
-fn ticket_card(t: &Ticket, info: &CardInfo) -> String {
+fn ticket_card(t: &Ticket, info: &CardInfo, ref_prefix: &str) -> String {
     let mut extra = String::new();
     if t.stage.is_run_stage() {
         extra.push_str(&format!(r##"<p class="meta">{}</p>"##, esc(&info.run_label)));
@@ -451,13 +465,20 @@ fn ticket_card(t: &Ticket, info: &CardInfo) -> String {
     if !next.is_empty() {
         extra.push_str(&format!(r##"<p class="meta"><strong>{next}</strong></p>"##));
     }
+    let tref = t.ticket_ref(ref_prefix);
+    let tref_html = if tref.is_empty() {
+        String::new()
+    } else {
+        format!(r##"<span class="tref">{}</span> "##, esc(&tref))
+    };
     format!(
         r##"<article class="card">
-<h3><a href="/tickets/{id}">{title}</a></h3>
+<h3><a href="/tickets/{id}">{tref_html}{title}</a></h3>
 <p>{chip} <span class="chip">Size {size}</span> <span class="chip">{prio}</span></p>
 {extra}
 </article>"##,
         id = t.id,
+        tref_html = tref_html,
         title = esc(&t.title),
         chip = stage_chip(&t.stage),
         size = size_label(&t.size),
@@ -502,7 +523,7 @@ fn empty_column_hint(id: &str) -> &'static str {
     }
 }
 
-pub fn board_partial(tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>) -> String {
+pub fn board_partial(tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>, ref_prefix: &str) -> String {
     // outerHTML swap: the response re-renders the whole #board element.
     // (The default innerHTML swap nest a fresh #board inside the old one
     // on every refresh — a squeezed duplicate board box.)
@@ -518,7 +539,7 @@ pub fn board_partial(tickets: &[Ticket], infos: &std::collections::HashMap<Strin
         for t in &items {
             let empty = CardInfo { latest_event: String::new(), run_label: String::new(), blocked_reason: String::new(), paused: false };
             let info = infos.get(&t.id).unwrap_or(&empty);
-            html.push_str(&ticket_card(t, info));
+            html.push_str(&ticket_card(t, info, ref_prefix));
         }
         html.push_str("</section>");
     }
@@ -574,10 +595,15 @@ fn getting_started(setup: &BoardSetup) -> String {
 }
 
 pub fn board_page(tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>, setup: &BoardSetup, shell: &ShellContext) -> String {
+    let ref_prefix = shell
+        .current_project_id
+        .as_deref()
+        .map(|pid| ref_prefix_for_project(shell, pid))
+        .unwrap_or_default();
     let body = format!(
         "<div class=\"board-wrap\"><div class=\"board-toolbar\"><h1 class=\"sr-only\">Board</h1></div>{setup}{board}</div>",
         setup = getting_started(setup),
-        board = board_partial(tickets, infos),
+        board = board_partial(tickets, infos, &ref_prefix),
     );
     page("Board", "/", "/", &body, shell)
 }
@@ -675,10 +701,18 @@ fn pm_sidebar(data: &PmChatData) -> String {
         s.push_str(r##"<p class="meta">No tickets in this project yet — tickets you create with the PM appear here.</p>"##);
     } else {
         s.push_str("<ul>");
+        let ref_prefix = factory_domain::project_ref_prefix(&data.log_project_name);
         for t in &data.tickets {
+            let tref = t.ticket_ref(&ref_prefix);
+            let tref_html = if tref.is_empty() {
+                String::new()
+            } else {
+                format!(r##"<span class="tref">{}</span> "##, esc(&tref))
+            };
             s.push_str(&format!(
-                r##"<li><a href="/tickets/{id}">{title}</a> {chip} <span class="meta">{date}</span></li>"##,
+                r##"<li>{tref_html}<a href="/tickets/{id}">{title}</a> {chip} <span class="meta">{date}</span></li>"##,
                 id = esc(&t.id),
+                tref_html = tref_html,
                 title = esc(&t.title),
                 chip = stage_chip(&t.stage),
                 date = t.created_at.format("%Y-%m-%d %H:%M"),
@@ -1403,15 +1437,21 @@ fn triage_section(d: &TicketPageData) -> String {
     )
 }
 
-pub fn ticket_main(d: &TicketPageData) -> String {
+pub fn ticket_main(d: &TicketPageData, ref_prefix: &str) -> String {
     let t = &d.ticket;
+    let tref = t.ticket_ref(ref_prefix);
+    let tref_html = if tref.is_empty() {
+        String::new()
+    } else {
+        format!(r##"<span class="tref">{}</span> "##, esc(&tref))
+    };
     format!(
         r##"<div id="ticket-main">
-<h1>{title}</h1>
+<h1>{tref_html}{title}</h1>
 <p>{chip} <span class="chip">Size {size}</span> <span class="chip">{prio}</span> <span class="chip">Project: {proj}</span></p>
 {triage}
 {live}
-<section aria-labelledby="desc-h"><h2 id="desc-h">Description</h2><p>{desc}</p>
+<section aria-labelledby="desc-h"><h2 id="desc-h">Description</h2><p class="ticket-desc">{desc}</p>
 <p class="meta">Constraints: {cons}</p>
 <p class="meta">Non-goals: {nongoals}</p></section>
 {chat}
@@ -1423,6 +1463,7 @@ pub fn ticket_main(d: &TicketPageData) -> String {
         chip = stage_chip(&t.stage),
         size = size_label(&t.size),
         prio = priority_label(&t.priority),
+        tref_html = tref_html,
         proj = esc(&t.project_id),
         triage = triage_section(d),
         live = live_section(d),
@@ -1440,7 +1481,14 @@ pub fn ticket_main(d: &TicketPageData) -> String {
 
 pub fn ticket_page(d: &TicketPageData, shell: &ShellContext) -> String {
     let next = format!("/tickets/{}", d.ticket.id);
-    page(&format!("Ticket: {}", d.ticket.title), "", &next, &ticket_main(d), shell)
+    let ref_prefix = ref_prefix_for_project(shell, &d.ticket.project_id);
+    let tref = d.ticket.ticket_ref(&ref_prefix);
+    let page_title = if tref.is_empty() {
+        format!("Ticket: {}", d.ticket.title)
+    } else {
+        format!("{tref} · Ticket: {}", d.ticket.title)
+    };
+    page(&page_title, "", &next, &ticket_main(d, &ref_prefix), shell)
 }
 
 /// The prompt an agent page shows: its own approved override first,
@@ -1829,8 +1877,9 @@ pub fn projects_main(projects: &[Project], agents: &[Agent]) -> String {
 <p class="meta">Test: {test}</p>
 <p class="meta">Lint: {lint}</p>
 <p class="meta">{team}</p>
-<div class="actions">{setup_btn}<form hx-post="/ui/projects/{id}/devops" hx-target="#projects-main" hx-swap="outerHTML"><button id="btn-devops-{id}" type="submit">Run DevOps profiler</button></form></div>
+<div class="actions">{setup_btn}<form hx-post="/ui/projects/{id}/devops" hx-target="#projects-main" hx-swap="outerHTML"><button id="btn-devops-{id}" type="submit">Run DevOps profiler</button></form><form hx-post="/ui/projects/{id}/import-git" hx-target="#projects-main" hx-swap="outerHTML"><label class="import-spread"><input type="checkbox" name="spread" value="on" checked> Spread recent work across the board</label><button type="submit" id="btn-import-git-{id}">Import git history</button></form></div>
 <p class="meta">DevOps profiler inspects the repo (on the project's latest ticket) and proposes profile changes for your confirmation. A committed <code>.factory/profile.toml</code> is loaded automatically at onboarding instead.</p>
+<p class="meta">Import git history reads this repo's log and files each stretch of work as a numbered ticket (LD-42-style refs from the project acronym; same-topic commits cluster into one, keeping the real commit dates). Commits already imported are skipped, so re-imports only add new work.</p>
 </article>"##,
             name = esc(&p.name),
             path = esc(&p.path),

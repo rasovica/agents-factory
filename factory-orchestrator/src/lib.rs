@@ -2,6 +2,7 @@
 //! scheduler (concurrency=1), capability-scoped run tokens, PM/HR logic.
 
 pub mod gitdrv;
+pub mod git_import;
 pub mod hr;
 pub mod pm;
 pub mod pm_log;
