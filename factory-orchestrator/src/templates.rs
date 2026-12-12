@@ -16,8 +16,8 @@
 use std::collections::HashMap;
 
 use factory_domain::{
-    Agent, AgentExperience, ChatMessage, PmLogKind, PmLogMessage, Priority, Project, PromptVersion,
-    RunEvent, Size, Stage, Ticket, EXPERIENCE_CHAR_BUDGET,
+    Agent, AgentExperience, ChatMessage, DesignKind, PmLogKind, PmLogMessage, Priority, Project,
+    PromptVersion, RunEvent, Size, Stage, Ticket, EXPERIENCE_CHAR_BUDGET,
 };
 use factory_router::AccountView;
 
@@ -571,6 +571,12 @@ pub struct PmDraftView {
     pub ticket: Ticket,
     pub project_name: String,
     pub history: Vec<crate::state::ChatTurn>,
+    /// Checklist met and human hasn't pressed Back: render the ticket
+    /// preview (Accept/Back) instead of the chat composer.
+    pub show_preview: bool,
+    /// Human pressed Back on the preview: chat mode even though the
+    /// checklist is met (summary card offers "Review ticket").
+    pub forced_chat: bool,
 }
 
 pub fn pm_chat_page(data: &PmChatData, shell: &ShellContext) -> String {
@@ -596,6 +602,14 @@ pub fn pm_chat_main(data: &PmChatData) -> String {
             format!("{}{}", pm_start_intro(data), pm_log_bubbles(data)),
             pm_start_composer(data),
             "Permanent PM conversation log",
+        ),
+        // Checklist met (and not forced back to chat): the chat swaps
+        // to the ticket preview with Accept/Back — not before.
+        Some(d) if d.show_preview => (
+            pm_draft_summary(d),
+            pm_draft_preview(d),
+            pm_draft_bottom(d),
+            "Ticket preview",
         ),
         Some(d) => (
             pm_draft_summary(d),
@@ -654,15 +668,7 @@ fn pm_log_bubbles(data: &PmChatData) -> String {
             r##"<p class="meta">One permanent conversation per project — add a project (top bar, Projects tab) and your PM chats will be kept here, across restarts.</p>"##.to_string()
         }
         Some(pid) => {
-            let name = if data.log_project_name.trim().is_empty() {
-                pid.as_str()
-            } else {
-                data.log_project_name.as_str()
-            };
-            let mut s = format!(
-                r##"<p class="meta">Permanent conversation for <strong>{}</strong> — kept across restarts. Switch projects in the top bar.</p>"##,
-                esc(name)
-            );
+            let mut s = String::new();
             if data.log.is_empty() {
                 s.push_str(r##"<p class="meta">No conversation yet for this project. Say hello below — the PM grills inline in this same log when you describe a change.</p>"##);
             } else {
@@ -734,9 +740,7 @@ fn pm_log_bubbles(data: &PmChatData) -> String {
 }
 
 fn pm_start_intro(data: &PmChatData) -> String {
-    let mut s = String::from(
-        r##"<p>New tickets start here — as a chat, not a form. Message the PM like you'd message a person: say what should change and whatever you already know. The PM estimates size and priority itself, grills you inline in this same log <strong>before</strong> anything is created, and when its checklist is met you create the ticket — it then appears on the <a href="/">Board</a> tab. Just chatting is fine too; no ticket is forced.</p>"##,
-    );
+    let mut s = String::new();
     // (In-flight grills now live in the sidebar rail — pm_sidebar.)
     if data.projects.is_empty() {
         s.push_str(r##"<p>Tickets belong to a project. <a href="/projects">Add a project first</a> — pointing the factory at a git clone also sets up its agent team (Designer, Dev, QA, DevOps, HR; the PM is built in) and loads its <code>.factory/profile.toml</code> if it has one.</p>"##);
@@ -794,6 +798,14 @@ fn pm_draft_summary(d: &PmDraftView) -> String {
     }
     if t.can_handoff() {
         s.push_str(r##"<p><span class="chip chip-done"><span aria-hidden="true">✓</span> PM checklist met — ready to create</span></p>"##);
+        if d.forced_chat {
+            // Back on the preview: chat again, with a way back to the
+            // ticket preview (Accept lives there).
+            s.push_str(&format!(
+                r##"<p><a href="/pm?draft={}&view=preview">Review ticket</a></p>"##,
+                esc(&d.id)
+            ));
+        }
     } else {
         s.push_str(r##"<p><span class="chip"><span aria-hidden="true">○</span> PM checklist not met yet — keep answering</span></p>"##);
     }
@@ -850,15 +862,71 @@ fn pm_draft_bubbles(d: &PmDraftView) -> String {
     s
 }
 
-fn pm_draft_bottom(d: &PmDraftView) -> String {
+/// Ticket preview: once the PM checklist is met the chat swaps to
+/// this (Accept/Back live in `pm_draft_bottom`). Shows exactly what
+/// will be created — nothing is created from here until Accept.
+fn pm_draft_preview(d: &PmDraftView) -> String {
     let t = &d.ticket;
-    let ready = t.can_handoff();
-    // Bounded scroll: on short viewports the skip/discard forms must
-    // never push the composer (or themselves) off-screen unreachable.
+    let mut s = String::from(
+        r##"<section class="ticket-preview" aria-labelledby="pm-preview-h"><h2 id="pm-preview-h">Ticket preview</h2>"##,
+    );
+    s.push_str(&format!(r##"<p><strong>{}</strong></p>"##, esc(&t.title)));
+    s.push_str(&format!(
+        r##"<p><span class="chip">Project: {}</span> <span class="chip">Size {}</span> <span class="chip">{}</span></p>"##,
+        esc(&d.project_name),
+        size_label(&t.size),
+        priority_label(&t.priority),
+    ));
+    if !t.description.trim().is_empty() {
+        s.push_str(&format!(r##"<p>{}</p>"##, esc(&t.description)));
+    }
+    if t.acceptance_criteria.is_empty() {
+        s.push_str(r##"<p class="meta">Acceptance criteria: none — waived by the PM-approved skip.</p>"##);
+    } else {
+        s.push_str(r##"<p class="meta">Acceptance criteria:</p><ol>"##);
+        for c in &t.acceptance_criteria {
+            s.push_str(&format!("<li>{}</li>", esc(c)));
+        }
+        s.push_str("</ol>");
+    }
+    if !t.constraints.trim().is_empty() {
+        s.push_str(&format!(r##"<p><strong>Constraints:</strong> {}</p>"##, esc(&t.constraints)));
+    }
+    if !t.non_goals.trim().is_empty() {
+        s.push_str(&format!(r##"<p><strong>Non-goals:</strong> {}</p>"##, esc(&t.non_goals)));
+    }
+    if let Some(kind) = &t.design_need {
+        let label = match kind {
+            DesignKind::Full => "full design (Designer)",
+            DesignKind::Lightweight => "lightweight technical spec (Designer)",
+            DesignKind::Skipped => "no designer step",
+        };
+        s.push_str(&format!(r##"<p><strong>Design:</strong> {}</p>"##, label));
+    }
+    if let Some(reason) = &t.override_skip {
+        s.push_str(&format!(
+            r##"<p class="meta">Created with a PM-approved skip — recorded: {}</p>"##,
+            esc(reason)
+        ));
+    }
+    s.push_str("</section>");
+    s
+}
+
+fn pm_draft_bottom(d: &PmDraftView) -> String {
+    if d.show_preview {
+        // Checklist met: Accept creates the ticket; Back returns to
+        // the chat (forced_chat) to discuss concerns first.
+        return format!(
+            r##"<div class="draft-actions"><div class="actions"><form hx-post="/ui/pm-chat/{id}/create" hx-target="#pm-main" hx-swap="outerHTML"><button class="primary" id="btn-pm-accept" type="submit">Accept — create ticket</button></form><a href="/pm?draft={id}&view=chat">Back to chat</a></div></div>"##,
+            id = d.id
+        );
+    }
+    // Chat mode: just the composer. Skip ("create it anyway") and
+    // discard happen conversationally — no panel under the chat.
+    // Bounded scroll: on short viewports the composer must never be
+    // pushed off-screen unreachable.
     let mut s = String::from(r##"<div class="draft-actions">"##);
-    // Same composer as intake: replies carry no structured fields —
-    // the PM (LLM, or deterministic fallback) files them into the
-    // draft itself. The Create button appears when the checklist is met.
     s.push_str(&format!(
         r##"<form class="composer" hx-post="/ui/pm-chat/message" hx-target="#pm-main" hx-swap="outerHTML" enctype="multipart/form-data">
 <input type="hidden" name="draft_id" value="{id}">
@@ -874,22 +942,6 @@ fn pm_draft_bottom(d: &PmDraftView) -> String {
         id = d.id,
         attach = ICON_ATTACH,
         send = ICON_SEND,
-    ));
-    if ready {
-        s.push_str(&format!(
-            r##"<div class="actions"><form hx-post="/ui/pm-chat/{id}/create" hx-target="#pm-main" hx-swap="outerHTML"><button class="primary" id="btn-pm-create" type="submit">Create ticket</button></form></div>
-<p class="meta">Creating lands you on the ticket page (design approval next, if any). The ticket then appears on the Board tab.</p>"##,
-            id = d.id
-        ));
-    }
-    s.push_str(&format!(
-        r##"<form hx-post="/ui/pm-chat/{id}/skip" hx-target="#pm-main" hx-swap="outerHTML">
-<label for="pm-case">Think this ticket is detailed enough already? Make your case — the PM decides whether it can be created with missing detail (waived items are recorded on the ticket)</label>
-<input id="pm-case" name="reason" type="text">
-<div class="actions"><button id="btn-pm-ask-skip" type="submit">Ask the PM to create it anyway</button></div>
-</form>
-<form hx-post="/ui/pm-chat/{id}/discard" hx-target="#pm-main" hx-swap="outerHTML"><div class="actions"><button id="btn-pm-discard" class="danger" type="submit">Discard draft</button></div></form>"##,
-        id = d.id
     ));
     s.push_str("</div>");
     s
@@ -1369,7 +1421,7 @@ fn effective_prompt_for<'a>(prompts: &'a [PromptVersion], agent: &Agent) -> Opti
         .or_else(|| prompts.iter().find(|p| p.agent_role == agent.role))
 }
 
-pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], _projects: &[Project], shell: &ShellContext) -> String {
+pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], ticket_counts: &std::collections::HashMap<String, usize>, _projects: &[Project], shell: &ShellContext) -> String {
     let mut rows = String::new();
     for a in agents {
         let skills_cell = if a.skills.is_empty() {
@@ -1378,7 +1430,7 @@ pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], _projects: &[Pro
             a.skills.join(", ")
         };
         rows.push_str(&format!(
-            "<tr><td><a href=\"/agents/{}\">{}</a></td><td>{}</td><td>{}</td><td>{:.0}%</td><td>{:.0}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td><a href=\"/agents/{}\">{}</a></td><td>{}</td><td>{}</td><td>{:.0}%</td><td>{:.0}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             a.id,
             esc(&a.name),
             esc(a.role.as_str()),
@@ -1386,12 +1438,13 @@ pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], _projects: &[Pro
             a.score.qa_pass_rate * 100.0,
             a.score.tokens_per_success,
             a.score.loop_incidents,
+            ticket_counts.get(&a.id).copied().unwrap_or(0),
             esc(&a.stack_fit.join(", ")),
             esc(&skills_cell),
         ));
     }
     if agents.is_empty() {
-        rows.push_str(r##"<tr><td colspan="8">No agents yet. <a href="/projects">Add a project</a> — its team (Designer, Dev, QA, DevOps, HR) is created automatically — or use “Set up project team” on an existing project there.</td></tr>"##);
+        rows.push_str(r##"<tr><td colspan="9">No agents yet. <a href="/projects">Add a project</a> — its team (Designer, Dev, QA, DevOps, HR) is created automatically — or use “Set up project team” on an existing project there.</td></tr>"##);
     }
     let mut pending = String::new();
     for p in prompts.iter().filter(|p| !p.approved) {
@@ -1407,41 +1460,17 @@ pub fn agents_page(agents: &[Agent], prompts: &[PromptVersion], _projects: &[Pro
     if pending.is_empty() {
         pending.push_str(r##"<p class="meta">No pending HR proposals.</p>"##);
     }
-    let mut versions = String::new();
-    for p in prompts {
-        let applies = match &p.agent_id {
-            Some(aid) => format!(
-                "{} → {}",
-                p.agent_role.as_str(),
-                agents
-                    .iter()
-                    .find(|a| &a.id == aid)
-                    .map(|a| a.name.clone())
-                    .unwrap_or_else(|| "agent".to_string())
-            ),
-            None => p.agent_role.as_str().to_string(),
-        };
-        versions.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            esc(&applies),
-            if p.approved { "Approved (active)" } else { "Pending" },
-            p.created_at.format("%Y-%m-%d %H:%M"),
-            esc(&p.content.chars().take(120).collect::<String>()),
-        ));
-    }
     let body = format!(
         r##"<h1 class="sr-only">Agents</h1>
 <section aria-labelledby="team-h"><h2 id="team-h">How the team works</h2>
 <p>The <strong>PM</strong> is built into the orchestrator (host-side, no container — it grills you on every ticket). Each project gets its own roster of <strong>Designer, Dev, QA, DevOps and HR</strong> agents, run in ephemeral containers; QA always runs separately from Dev, and HR keeps the scorecards below. Adding a project creates this team automatically (or use <a href="/projects">Projects → Set up project team</a> for projects added earlier).</p></section>
 <section aria-labelledby="roster-h"><h2 id="roster-h">Roster &amp; scorecards</h2>
 <table><caption>Per-project agent roster with HR scorecards</caption>
-<thead><tr><th scope="col">Name</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">QA pass</th><th scope="col">Tokens / success</th><th scope="col">Loop incidents</th><th scope="col">Stack fit</th><th scope="col">Skills</th></tr></thead>
+<thead><tr><th scope="col">Name</th><th scope="col">Role</th><th scope="col">Status</th><th scope="col">QA pass</th><th scope="col">Tokens / success</th><th scope="col">Loop incidents</th><th scope="col">Tickets processed</th><th scope="col">Stack fit</th><th scope="col">Skills</th></tr></thead>
 <tbody>{rows}</tbody></table></section>
 <section aria-labelledby="prompts-h"><h2 id="prompts-h">HR prompt proposals</h2>
-<div id="prompts"><ul>{pending}</ul>
-<table><caption>All prompt versions</caption>
-<thead><tr><th scope="col">Role</th><th scope="col">State</th><th scope="col">Created</th><th scope="col">Content (preview)</th></tr></thead>
-<tbody>{versions}</tbody></table></div></section>"##
+<div id="prompts"><ul>{pending}</ul></div>
+<p class="meta">Prompt version history lives on each agent's own page (click an agent name) — no wall of prompts here.</p></section>"##
     );
     page("Agents", "/agents", "/agents", &body, shell)
 }
@@ -1571,6 +1600,9 @@ pub fn agent_page(
 <section aria-labelledby=\"skills-h\"><h2 id=\"skills-h\">Loaded skills</h2>\
 {skills_html}\
 </section>\
+<section aria-labelledby=\"pv-h\"><h2 id=\"pv-h\">Prompt versions</h2>\
+{prompt_versions}\
+</section>\
 <section aria-labelledby=\"prompt-h\"><h2 id=\"prompt-h\">Prompt</h2>\
 <p class=\"meta\">{prompt_meta} HR proposals (unapproved) are for agent-suggested changes.</p>\
 <form hx-post=\"/ui/prompts/{agent_id}/edit\">\
@@ -1591,6 +1623,7 @@ pub fn agent_page(
         agent_id = agent.id,
         prompt = esc(&prompt),
         prompt_meta = prompt_meta,
+        prompt_versions = agent_prompt_versions_section(prompts, agent),
         skills_html = skills_html,
         exp_fragment = experiences_fragment(&agent.id, experiences, used_chars),
     );
@@ -1854,7 +1887,7 @@ mod tests {
                 paused: false, profile_proposal: String::new(),
                 chat: Vec::new(), subagents: std::collections::HashMap::new(),
             }, &shell),
-            agents_page(&[], &[], &[project.clone()], &shell),
+            agents_page(&[], &[], &std::collections::HashMap::new(), &[project.clone()], &shell),
             router_page(&[], &[], &[], (0, 0, 0.0), &shell),
             projects_page(&[project.clone()], &[], &shell),
             setup_page(None, &shell),
@@ -1919,7 +1952,8 @@ mod tests {
         assert!(all_pages.contains("Ticket chat"), "ticket page must be a chat");
         assert!(all_pages.contains("Save triage"), "ticket page must let the human re-triage size/priority");
         assert!(all_pages.contains("Message this ticket"), "ticket chat composer must be present");
-        assert!(pm_start.contains("before</strong> anything is created"), "pm start must explain grill-before-create");
+        assert!(!pm_start.contains("New tickets start here"), "no useless intro paragraph on the PM page");
+        assert!(!pm_start.contains("Permanent conversation for"), "no permanent-conversation boilerplate on the PM page");
         // PM chat draft: summary card, chat bubbles, reply composer,
         // ask-the-PM skip and discard affordances.
         let pm_draft = pm_chat_main(&PmChatData {
@@ -1932,16 +1966,52 @@ mod tests {
                     crate::state::ChatTurn::Pm("What must not change (constraints)?".into()),
                     crate::state::ChatTurn::You("Nothing critical".into()),
                 ],
+                show_preview: false,
+                forced_chat: false,
             }),
             ..Default::default()
         });
         assert!(pm_draft.contains("for=\"pm-reply\""), "draft chat must carry the reply composer");
         assert!(pm_draft.contains("Reply to the PM"), "composer must be labelled for the human");
         assert!(!pm_draft.contains("Send answer"), "no per-question answer form — one chat composer");
-        assert!(pm_draft.contains("Ask the PM to create it anyway"), "draft chat must let the human ask the PM for a skip");
-        assert!(pm_draft.contains("the PM decides"), "skip ask must name the PM as decision-maker, never a human bypass");
-        assert!(pm_draft.contains("Discard draft"), "draft chat must offer discard");
+        assert!(!pm_draft.contains("Ask the PM to create it anyway"), "no skip panel under the chat — the ask happens in chat");
+        assert!(!pm_draft.contains("Discard draft"), "no discard button under the chat — discard happens in chat");
         assert!(pm_draft.contains("Grilling conversation"), "draft chat log must be labelled");
+        // Checklist met: the chat swaps to the ticket preview with
+        // Accept/Back — and no composer at all (not before).
+        let mut ready_ticket = fixture_ticket();
+        ready_ticket.pm_checklist_met = true;
+        let pm_preview = pm_chat_main(&PmChatData {
+            projects: vec![project.clone()],
+            draft: Some(PmDraftView {
+                id: "draft-2".into(),
+                ticket: ready_ticket.clone(),
+                project_name: "proj".into(),
+                history: vec![crate::state::ChatTurn::Pm("Done — here's the ticket.".into())],
+                show_preview: true,
+                forced_chat: false,
+            }),
+            ..Default::default()
+        });
+        assert!(pm_preview.contains("Ticket preview"), "ready draft must swap to the ticket preview");
+        assert!(pm_preview.contains("Accept — create ticket"), "preview must offer Accept");
+        assert!(pm_preview.contains("Back to chat"), "preview must offer Back to chat");
+        assert!(!pm_preview.contains("for=\"pm-reply\""), "preview replaces the composer");
+        // Back on the preview: chat again, summary offers Review ticket.
+        let pm_forced = pm_chat_main(&PmChatData {
+            projects: vec![project.clone()],
+            draft: Some(PmDraftView {
+                id: "draft-3".into(),
+                ticket: ready_ticket,
+                project_name: "proj".into(),
+                history: vec![crate::state::ChatTurn::Pm("What should I change?".into())],
+                show_preview: false,
+                forced_chat: true,
+            }),
+            ..Default::default()
+        });
+        assert!(pm_forced.contains("for=\"pm-reply\""), "forced chat keeps the composer");
+        assert!(pm_forced.contains("Review ticket"), "forced-chat summary must offer Review ticket");
         // Sidebar rail: the project's created tickets + in-flight grills.
         let ft = fixture_ticket();
         let pm_side = pm_chat_main(&PmChatData {
@@ -1981,13 +2051,57 @@ mod tests {
         assert!(projects_main(&[project], &[]).contains("Auto — .factory/profile.toml"), "image select must default to profile auto-load");
 
         // Agents page explains the built-in PM and the empty roster.
-        let ag = agents_page(&[], &[], &[], &ShellContext::default());
+        let ag = agents_page(&[], &[], &std::collections::HashMap::new(), &[], &ShellContext::default());
         assert!(ag.contains("built into the orchestrator"), "agents page must explain the PM");
         assert!(ag.contains("No agents yet"), "empty roster needs guidance");
     }
 }
 
-/// Fragment for the prompts section (HTMX swap target `#prompts`).
+/// Prompt-version history for one agent: its own versions plus the
+/// shared role-level ones, one clean row per version (Role / State /
+/// Created / Content preview). The effective (active) version is
+/// marked; no wall of unrelated prompts.
+fn agent_prompt_versions_section(prompts: &[PromptVersion], agent: &Agent) -> String {
+    let active_id = effective_prompt_for(prompts, agent).map(|p| p.id.clone());
+    let mut rows = String::new();
+    for p in prompts.iter().filter(|p| {
+        p.agent_role == agent.role
+            && (p.agent_id.is_none() || p.agent_id.as_deref() == Some(agent.id.as_str()))
+    }) {
+        let state = if Some(&p.id) == active_id.as_ref() {
+            "Active"
+        } else if p.approved {
+            "Approved"
+        } else {
+            "Pending"
+        };
+        let scope = if p.agent_id.is_some() {
+            "this agent"
+        } else {
+            "all agents of this role"
+        };
+        rows.push_str(&format!(
+            "<tr><td>{} — {}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(p.agent_role.as_str()),
+            scope,
+            state,
+            p.created_at.format("%Y-%m-%d %H:%M"),
+            esc(&p.content.chars().take(120).collect::<String>()),
+        ));
+    }
+    if rows.is_empty() {
+        return r##"<p class="meta">No prompt versions for this agent yet — saving a prompt above creates the first one.</p>"##.to_string();
+    }
+    format!(
+        r##"<table><caption>Prompt versions for {}</caption>
+<thead><tr><th scope="col">Role</th><th scope="col">State</th><th scope="col">Created</th><th scope="col">Content (preview)</th></tr></thead>
+<tbody>{rows}</tbody></table>"##,
+        esc(&agent.name)
+    )
+}
+
+/// Fragment for the prompts section (HTMX swap target `#prompts`):
+/// pending HR proposals only — version history lives on each agent page.
 pub fn prompts_fragment(prompts: &[PromptVersion]) -> String {
     let mut pending = String::new();
     for p in prompts.iter().filter(|p| !p.approved) {
@@ -2003,21 +2117,5 @@ pub fn prompts_fragment(prompts: &[PromptVersion]) -> String {
     if pending.is_empty() {
         pending.push_str(r##"<p class="meta">No pending HR proposals.</p>"##);
     }
-    let mut versions = String::new();
-    for p in prompts {
-        let applies = match &p.agent_id {
-            Some(_) => format!("{} (agent-specific)", p.agent_role.as_str()),
-            None => p.agent_role.as_str().to_string(),
-        };
-        versions.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            esc(&applies),
-            if p.approved { "Approved (active)" } else { "Pending" },
-            p.created_at.format("%Y-%m-%d %H:%M"),
-            esc(&p.content.chars().take(120).collect::<String>()),
-        ));
-    }
-    format!(
-        "<ul>{pending}</ul><table><caption>All prompt versions</caption><thead><tr><th scope=\"col\">Role</th><th scope=\"col\">State</th><th scope=\"col\">Created</th><th scope=\"col\">Content (preview)</th></tr></thead><tbody>{versions}</tbody></table>"
-    )
+    format!("<ul>{pending}</ul>")
 }

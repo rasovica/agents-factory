@@ -2744,7 +2744,17 @@ async fn agents_page_ep(
     }
     let prompts = state.store.list_prompts().map_err(store_err)?;
     let projects = state.store.list_projects().map_err(store_err)?;
-    Ok(Html(templates::agents_page(&agents, &prompts, &projects, &shell)))
+    // Tickets processed per agent: distinct tickets with at least one
+    // succeeded run by that agent.
+    let mut seen: std::collections::HashMap<String, std::collections::HashSet<String>> = Default::default();
+    for r in state.store.list_runs().unwrap_or_default() {
+        if r.status == factory_domain::RunStatus::Succeeded {
+            seen.entry(r.agent_id.clone()).or_default().insert(r.ticket_id.clone());
+        }
+    }
+    let ticket_counts: std::collections::HashMap<String, usize> =
+        seen.into_iter().map(|(a, s)| (a, s.len())).collect();
+    Ok(Html(templates::agents_page(&agents, &prompts, &ticket_counts, &projects, &shell)))
 }
 
 async fn agent_page_ep(
@@ -3011,6 +3021,9 @@ async fn ui_create_ticket(
 struct PmQuery {
     draft: Option<String>,
     project: Option<String>,
+    /// "chat" forces the grill chat (Back on the ticket preview);
+    /// "preview" clears it (Review ticket). Absent = default swap.
+    view: Option<String>,
 }
 
 /// REST: the permanent per-project PM log (API-first mirror of `/pm`).
@@ -3073,17 +3086,23 @@ async fn pm_chat_data_for_project(
             None => (Vec::new(), None, String::new()),
         }
     };
-    let draft = mine.map(|d| {
+    let draft = mine.map(|mut d| {
         let project_name = projects
             .iter()
             .find(|p| p.id == d.ticket.project_id)
             .map(|p| p.name.clone())
             .unwrap_or_else(|| d.ticket.project_id.clone());
+        pm::refresh_checklist(&mut d.ticket);
+        // Checklist met → preview swap, unless the human pressed Back
+        // on the preview to keep chatting (forced_chat on the draft).
+        let show_preview = d.ticket.can_handoff() && !d.forced_chat;
         templates::PmDraftView {
             id: d.ticket.id.clone(),
             ticket: d.ticket,
             project_name,
             history: d.history,
+            show_preview,
+            forced_chat: d.forced_chat,
         }
     });
     // Sidebar: the log project's created tickets, newest first.
@@ -3117,6 +3136,17 @@ async fn pm_chat_page_ep(
     let mut out = HeaderMap::new();
     if let Some(pid) = q.project.as_deref().filter(|id| shell.projects.iter().any(|p| &p.id == id)) {
         out.insert(axum::http::header::SET_COOKIE, project_cookie_header(pid));
+    }
+    // Preview/chat toggle: ?view=chat forces the chat (Back on the
+    // ticket preview), ?view=preview clears it (Review ticket). The
+    // flag lives on the draft so HTMX replies stay in chat mode.
+    if let (Some(id), Some(v)) = (q.draft.as_deref(), q.view.as_deref()) {
+        if v == "chat" || v == "preview" {
+            let mut drafts = state.pm_drafts.lock().await;
+            if let Some(d) = drafts.get_mut(id) {
+                d.forced_chat = v == "chat";
+            }
+        }
     }
     let data = pm_chat_data_for_project(&state, &headers, q.draft.as_deref(), q.project.as_deref(), None).await;
     Ok((out, Html(templates::pm_chat_page(&data, &shell))))
@@ -3571,6 +3601,15 @@ async fn ui_pm_chat_message(
             None => draft.history.push(state::ChatTurn::You(message.clone())),
         }
         append_pm_turn(&state, &project_id, "You", PmLogKind::Message, message.clone(), None, None, image);
+        // Conversational discard: "discard this", "forget it" — the
+        // draft is dropped right here in chat (no separate panel).
+        if pm::detect_discard_request(&message) {
+            let goodbye = "No problem — I've dropped that draft. Describe a fresh change whenever you're ready.";
+            append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, goodbye.to_string(), None, None, None);
+            state.pm_drafts.lock().await.remove(&id);
+            let data = pm_chat_data(&state, &headers, None, None).await;
+            return Ok(Html(templates::pm_chat_main(&data)));
+        }
         let reply = pm_converse_llm(&state, &draft.ticket, &draft.history).await;
         let (bubble, bubble_qid) = match &reply {
             Some(r) => {
@@ -3581,15 +3620,33 @@ async fn ui_pm_chat_message(
                 }
             }
             None => {
-                // No model configured: file the message against the
-                // current frontier question so the deterministic grill
-                // still completes through chat — never a dead end.
-                if let Some(q) = pm::frontier_questions(&draft.ticket).into_iter().next() {
-                    let _ = pm::apply_answer(&mut draft.ticket, &q.id, &message);
+                // No model configured: a "create it anyway" case goes
+                // through the same PM decision as the LLM skip path;
+                // otherwise file the message against the current
+                // frontier question so the deterministic grill still
+                // completes through chat — never a dead end.
+                if pm::detect_skip_request(&message) {
+                    let decision = pm::evaluate_skip(&draft.ticket, &message);
+                    if decision.approved {
+                        draft.ticket.override_skip = Some(decision.recorded(&message));
+                    }
+                    (decision.message, Some("q-skip".to_string()))
+                } else {
+                    if let Some(q) = pm::frontier_questions(&draft.ticket).into_iter().next() {
+                        let _ = pm::apply_answer(&mut draft.ticket, &q.id, &message);
+                    }
+                    pm_fallback_bubble(&draft.ticket)
                 }
-                pm_fallback_bubble(&draft.ticket)
             }
         };
+        // The PM itself decided the human wants this draft dropped.
+        if reply.as_ref().is_some_and(|r| r.discard) {
+            let goodbye = "No problem — I've dropped that draft. Describe a fresh change whenever you're ready.";
+            append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, goodbye.to_string(), None, None, None);
+            state.pm_drafts.lock().await.remove(&id);
+            let data = pm_chat_data(&state, &headers, None, None).await;
+            return Ok(Html(templates::pm_chat_main(&data)));
+        }
         pm::refresh_checklist(&mut draft.ticket);
         draft.history.push(state::ChatTurn::Pm(bubble.clone()));
         append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, bubble, None, bubble_qid.as_deref(), None);
@@ -3615,6 +3672,15 @@ async fn ui_pm_chat_message(
     }
     if !projects.iter().any(|p| p.id == project_id) {
         let data = pm_chat_data(&state, &headers, None, Some("That project no longer exists — pick one in the top bar and try again.".into())).await;
+        return Ok(Html(templates::pm_chat_main(&data)));
+    }
+    // A greeting ("hi pm") opens no ticket: greet back in the same
+    // permanent log and let the human describe work when ready. No
+    // draft, no estimation narration — just a conversation.
+    if image_bytes.is_none() && pm::is_greeting_only(&message) {
+        append_pm_turn(&state, &project_id, "You", PmLogKind::Message, message.clone(), None, None, None);
+        append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, "Hey! What are we building or fixing today?".to_string(), None, None, None);
+        let data = pm_chat_data(&state, &headers, None, None).await;
         return Ok(Html(templates::pm_chat_main(&data)));
     }
     // Attach the opening image (if any) before the draft exists.
@@ -3658,9 +3724,6 @@ async fn ui_pm_chat_message(
     let est = pm::estimate(&ticket, &project_tickets, "");
     ticket.size = est.size;
     ticket.priority = est.priority;
-    let estimate_text = format!("{} You can re-triage size/priority on the ticket page any time.", est.why);
-    history.push(state::ChatTurn::Pm(estimate_text.clone()));
-    append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, estimate_text, None, None, None);
     pm::refresh_checklist(&mut ticket);
 
     // First PM reply: LLM-generated when a PM model is configured,
@@ -3684,7 +3747,7 @@ async fn ui_pm_chat_message(
         .pm_drafts
         .lock()
         .await
-        .insert(id.clone(), state::PmDraft { ticket, history });
+        .insert(id.clone(), state::PmDraft { ticket, history, forced_chat: false });
     let data = pm_chat_data(&state, &headers, Some(&id), None).await;
     Ok(Html(templates::pm_chat_main(&data)))
 }
@@ -4981,9 +5044,11 @@ mod profile_file_tests {
         assert!(html.contains("name=\"draft_id\""), "draft reply composer must be present: {html}");
         assert!(!html.contains("Start grilling"), "no start form — chat is the intake: {html}");
         assert!(!html.contains("name=\"title\""), "no title field — PM derives it: {html}");
-        // The PM made its own estimate from the message, in chat — the
-        // human was never asked to pick size or priority.
-        assert!(html.contains("priority High"), "PM estimate bubble must name its call: {html}");
+        // The PM made its own estimate from the message; it shows on
+        // the pinned summary card (never asked of the human, and no
+        // estimation narration bubble in the chat).
+        assert!(html.contains(">High<"), "PM estimate must show on the summary card: {html}");
+        assert!(!html.contains("I'll call it size"), "no estimation narration bubble: {html}");
         assert!(!html.contains("name=\"size\""), "no human size picker: {html}");
         assert!(!html.contains("name=\"priority\""), "no human priority picker: {html}");
         let draft_id = html
@@ -5151,11 +5216,13 @@ mod profile_file_tests {
         // PM-estimated triage persisted (opening message says the customer is waiting -> High).
         assert_eq!(ticket.priority, Priority::High);
         assert_eq!(ticket.size, Size::M);
-        // The grill seeded the ticket chat: opening message + estimate are history.
+        // The grill seeded the ticket chat: opening message is history,
+        // but the estimate is NOT narrated as a bubble — it lives on
+        // the ticket fields (size/priority set above).
         let chat = store.chat_for_ticket(&draft_id).unwrap();
         assert!(
-            chat.iter().any(|m| m.author == "PM" && m.text.contains("priority High")),
-            "estimate must be in ticket chat: {chat:?}"
+            !chat.iter().any(|m| m.text.contains("I'll call it size")),
+            "estimate narration must not appear as a bubble: {chat:?}"
         );
         assert!(
             chat.iter().any(|m| m.author == "You" && m.text.contains("waiting on this")),

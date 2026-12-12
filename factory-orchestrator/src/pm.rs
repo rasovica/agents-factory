@@ -328,6 +328,10 @@ pub struct PmReply {
     /// that agent's own prompt/skills host-side. Not a ticket field.
     #[serde(default)]
     pub improve: Option<PmImprove>,
+    /// Human wants this draft abandoned ("discard it", "forget it"):
+    /// the orchestrator drops the draft conversationally.
+    #[serde(default)]
+    pub discard: bool,
 }
 
 /// "Improve this agent" request carried by a PM reply.
@@ -384,19 +388,24 @@ pub fn converse_system_prompt(project_name: &str, context_tickets: &[Ticket], te
     }
     format!(
         "You are the PM of the software factory project \"{project_name}\". You talk with the human \
-in chat to turn a rough idea into a testable ticket. You own estimation (size/priority are already \
-set by you — never ask the human to pick them) and the grill checklist: testable acceptance \
-criteria and constraints at minimum. Grill conversationally: acknowledge briefly, then ask ONE \
-focused question at a time. When the human answers, distil their words into the structured fields \
-below (criteria one per line, plain and testable). If the human argues the ticket is detailed \
-enough already, put their case in skip_case. If the checklist is already met, briefly confirm in \
-one short sentence what you captured and ask nothing more — never tell the human to create \
-anything or click anything; the create control is right there in the UI. You also own this team's prompts and skills: when the human asks you to improve, teach, fix, or retune an agent (by the exact name from the team list), set \"improve\" with that agent's name and the instruction in their words, and confirm briefly in text — the factory applies the revision (prompt and skill changes), so never just talk about it. When a team is created its agents are loaded with role-default skills (grilling for your own discipline; Rust for Dev; verification + security review for QA; design-craft for Designer; containers for DevOps; prompt stewardship for HR) — keep those current in your head when advising.\n\
+in chat to turn a rough idea into a testable ticket. Talk like a person, not a form: respond to \
+what the human actually said. If they greet you or make small talk, greet back warmly and ask what \
+they're working on — don't jump into estimation or checklist talk before they've described any \
+work. Never narrate size, priority, or checklist state in your reply text; the UI shows that and \
+estimation is internal (never ask the human to pick size/priority). When the human describes work: \
+acknowledge briefly, then ask ONE focused question at a time about what's still missing (testable \
+acceptance criteria and constraints are the minimum). Distil their answers into the structured \
+fields below (criteria one per line, plain and testable). If the human argues the ticket is \
+detailed enough already or asks to create it anyway, put their case in skip_case. If the human \
+wants to abandon this draft (\"discard\", \"forget it\", \"never mind\"), set discard to true and \
+say a brief natural goodbye to the draft. If the checklist is already met, briefly confirm in one \
+short sentence what you captured and ask nothing more — never tell the human to create anything or \
+click anything; the Accept/Back controls are right there in the UI. You also own this team's prompts and skills: when the human asks you to improve, teach, fix, or retune an agent (by the exact name from the team list), set \"improve\" with that agent's name and the instruction in their words, and confirm briefly in text — the factory applies the revision (prompt and skill changes), so never just talk about it. When a team is created its agents are loaded with role-default skills (grilling for your own discipline; Rust for Dev; verification + security review for QA; design-craft for Designer; containers for DevOps; prompt stewardship for HR) — keep those current in your head when advising.\n\
 {ctx}{team_ctx}\n\
 Reply with ONLY a JSON object, no prose outside it:\n\
 {{\"text\": \"<what the human sees>\", \"criteria\": \"<optional, one per line>\", \
 \"constraints\": \"<optional>\", \"non_goals\": \"<optional>\", \
-\"design_need\": \"<optional: full|lightweight|skipped>\", \"skip_case\": \"<optional>\", \"improve\": {{\"agent\": \"<optional: exact agent name>\", \"instruction\": \"<optional: what to change>\"}}}}\n\
+\"design_need\": \"<optional: full|lightweight|skipped>\", \"skip_case\": \"<optional>\", \"discard\": \"<optional: true if the human wants this draft dropped>\", \"improve\": {{\"agent\": \"<optional: exact agent name>\", \"instruction\": \"<optional: what to change>\"}}}}\n\
 Omit fields you are not setting this turn. Keep \"text\" short and natural."
     )
 }
@@ -506,6 +515,68 @@ pub fn detect_improve_request(message: &str, team_names: &[String]) -> Option<(S
         }
     }
     None
+}
+
+/// True when the message is nothing but a greeting ("hi", "hey pm",
+/// "good morning") — no work described yet. Intake uses it to avoid
+/// filing a greeting as the ticket description; the PM just greets back.
+pub fn is_greeting_only(message: &str) -> bool {
+    let t = message.trim().to_ascii_lowercase();
+    let words: Vec<&str> = t
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() || words.len() > 4 {
+        return false;
+    }
+    const GREET: &[&str] = &["hi", "hello", "hey", "yo", "hiya", "hallo", "morning", "afternoon", "evening", "good"];
+    if !GREET.contains(&words[0]) {
+        return false;
+    }
+    words.iter().all(|w| GREET.contains(w) || *w == "pm" || *w == "there")
+}
+
+/// Deterministic "drop this draft" detector: abandon-it phrases in
+/// the human's message ("discard this", "forget it"). Cheap path so
+/// discarding works even when the converse model rambles.
+pub fn detect_discard_request(message: &str) -> bool {
+    let lower = message.trim().to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "discard",
+        "forget it",
+        "never mind",
+        "nevermind",
+        "drop it",
+        "drop this",
+        "scrap that",
+        "cancel that",
+    ];
+    // Abandon-first phrasing ("discard this", "forget it") always
+    // counts; otherwise only short messages (so "add a discard
+    // button" describing work doesn't nuke the draft).
+    if PHRASES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    lower.split_whitespace().count() <= 5 && PHRASES.iter().any(|p| lower.contains(p))
+}
+
+/// Deterministic "create it anyway" detector for the no-model
+/// fallback: the human argues the ticket is detailed enough — the
+/// whole message becomes the skip case for `evaluate_skip`.
+pub fn detect_skip_request(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    [
+        "create it anyway",
+        "create anyway",
+        "detailed enough",
+        "just create it",
+        "good enough as is",
+        "enough detail",
+        "skip the questions",
+        "skip the grilling",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
 }
 
 /// Apply structured updates from a PM reply to the draft ticket.
@@ -663,6 +734,25 @@ mod tests {
             detect_improve_request("improve the build speed", &team).is_none(),
             "keyword without a team name must not fire"
         );
+    }
+
+    #[test]
+    fn greeting_discard_skip_detectors() {
+        assert!(is_greeting_only("hi"));
+        assert!(is_greeting_only("Hi pm"));
+        assert!(is_greeting_only("hey there!"));
+        assert!(is_greeting_only("good morning"));
+        assert!(!is_greeting_only("hi, please add a dark mode toggle"));
+        assert!(!is_greeting_only("add a button that exports CSV"));
+        assert!(!is_greeting_only(""));
+
+        assert!(detect_discard_request("discard this draft"));
+        assert!(detect_discard_request("forget it, never mind"));
+        assert!(!detect_discard_request("the discard feature should log an event"));
+
+        assert!(detect_skip_request("it's detailed enough, create it anyway"));
+        assert!(detect_skip_request("just create it"));
+        assert!(!detect_skip_request("please create a ticket for the login bug"));
     }
 
     #[test]

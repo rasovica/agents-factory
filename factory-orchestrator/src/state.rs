@@ -125,6 +125,10 @@ pub struct PmDraft {
     pub ticket: Ticket,
     /// Chat history in order (PM questions/decisions, human answers/cases).
     pub history: Vec<ChatTurn>,
+    /// Human pressed "Back" on the ticket preview: stay in chat even
+    /// though the checklist is met, so they can raise concerns. Cleared
+    /// by returning to the preview (`?view=preview`).
+    pub forced_chat: bool,
 }
 
 #[derive(Clone)]
