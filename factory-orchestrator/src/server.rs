@@ -3500,7 +3500,7 @@ async fn pm_converse_llm(
 fn pm_fallback_bubble(ticket: &Ticket) -> (String, Option<String>) {
     if ticket.can_handoff() {
         return (
-            "That's everything I need — criteria, constraints and the design call are captured, so the PM checklist is met. Keep chatting if you want changes.".into(),
+            "That's everything I need — criteria, constraints and the design call are captured, so the PM checklist is met. Accept the preview to create the ticket, then kick off the designer from the ticket page.".into(),
             None,
         );
     }
