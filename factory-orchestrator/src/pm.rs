@@ -20,7 +20,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use factory_domain::{AgentRole, DesignKind, Priority, Stage, Ticket};
+use factory_domain::{AgentRole, DeployConfig, DesignKind, Priority, Stage, Ticket};
 
 /// The PM's own triage call for a new ticket: the human never estimates
 /// size/priority on a form — the PM reads the title/description (plus an
@@ -332,6 +332,52 @@ pub struct PmReply {
     /// the orchestrator drops the draft conversationally.
     #[serde(default)]
     pub discard: bool,
+    /// Stage a preview release with this title (human asked to ship /
+    /// "make a preview"). The orchestrator merges the integration
+    /// branch onto the preview branch, builds it and keeps artifacts.
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub stage_release: Option<String>,
+    /// Promote the newest preview release to production. Only ever set
+    /// when the human explicitly approved that promotion in this turn.
+    #[serde(default)]
+    pub promote_release: bool,
+}
+
+/// Accept a string, null, or a JSON array/object scalar field without
+/// failing the whole reply (free models are creative).
+fn de_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct V;
+    impl<'de> serde::de::Visitor<'de> for V {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a string or null")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(if v { Some(String::new()) } else { None })
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            d: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            d.deserialize_any(V)
+        }
+    }
+    deserializer.deserialize_any(V)
 }
 
 /// "Improve this agent" request carried by a PM reply.
@@ -366,7 +412,13 @@ where
 /// System prompt for the host-side PM converse call. Carries the
 /// project context the PM owns (existing tickets) so the human never
 /// has to supply estimation context themselves.
-pub fn converse_system_prompt(project_name: &str, context_tickets: &[Ticket], team: &[(String, AgentRole)]) -> String {
+pub fn converse_system_prompt(
+    project_name: &str,
+    context_tickets: &[Ticket],
+    team: &[(String, AgentRole)],
+    deploy: &DeployConfig,
+    unreleased: &[String],
+) -> String {
     let mut ctx = String::from("Current open tickets in this project:\n");
     if context_tickets.is_empty() {
         ctx.push_str("- (none yet)\n");
@@ -386,6 +438,45 @@ pub fn converse_system_prompt(project_name: &str, context_tickets: &[Ticket], te
             team_ctx.push_str(&format!("- {} ({})\n", name, role.label()));
         }
     }
+    // How this project ships. The PM owns the release cadence: work
+    // lands on the integration branch, the PM stages a preview (with
+    // real artifacts to look at), and only a human promotes it.
+    let integration = if deploy.integration_branch.trim().is_empty() {
+        "the repo's current branch"
+    } else {
+        deploy.integration_branch.trim()
+    };
+    let preview_branch = if deploy.preview_branch.trim().is_empty() {
+        "preview"
+    } else {
+        deploy.preview_branch.trim()
+    };
+    let prod_branch = if deploy.prod_branch.trim().is_empty() {
+        "main"
+    } else {
+        deploy.prod_branch.trim()
+    };
+    let artifacts = if deploy.artifact_glob.trim().is_empty() && deploy.preview_url.trim().is_empty() {
+        "no artifacts configured yet — ask what a reviewer should open or install"
+    } else if deploy.artifact_glob.trim().is_empty() {
+        "the preview URL on the project"
+    } else {
+        deploy.artifact_glob.trim()
+    };
+    let mut ship_ctx = String::from("How this project ships:\n");
+    ship_ctx.push_str(&format!(
+        "- Finished tickets merge to the integration branch `{integration}`.\n\
+- You stage releases: `{integration}` → `{preview_branch}`, which builds and keeps artifacts ({artifacts}). Reviewers open or install that preview.\n\
+- `{prod_branch}` is production. Promoting a release is the human's decision on the Deployments tab — you never claim something is live, and you never promote on your own initiative.\n"
+    ));
+    if unreleased.is_empty() {
+        ship_ctx.push_str("- Nothing finished is waiting for a release right now.\n");
+    } else {
+        ship_ctx.push_str(&format!(
+            "- Finished but not yet released: {}\n",
+            unreleased.iter().take(20).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
     format!(
         "You are the PM of the software factory project \"{project_name}\". You talk with the human \
 in chat to turn a rough idea into a testable ticket. Talk like a person, not a form: respond to \
@@ -400,12 +491,12 @@ detailed enough already or asks to create it anyway, put their case in skip_case
 wants to abandon this draft (\"discard\", \"forget it\", \"never mind\"), set discard to true and \
 say a brief natural goodbye to the draft. If the checklist is already met, briefly confirm in one \
 short sentence what you captured and ask nothing more — never tell the human to create anything or \
-click anything; the Accept/Back controls are right there in the UI. You also own this team's prompts and skills: when the human asks you to improve, teach, fix, or retune an agent (by the exact name from the team list), set \"improve\" with that agent's name and the instruction in their words, and confirm briefly in text — the factory applies the revision (prompt and skill changes), so never just talk about it. When a team is created its agents are loaded with role-default skills (grilling for your own discipline; Rust for Dev; verification + security review for QA; design-craft for Designer; containers for DevOps; prompt stewardship for HR) — keep those current in your head when advising.\n\
-{ctx}{team_ctx}\n\
+click anything; the Accept/Back controls are right there in the UI. You also own this team's prompts and skills: when the human asks you to improve, teach, fix, or retune an agent (by the exact name from the team list), set \"improve\" with that agent's name and the instruction in their words, and confirm briefly in text — the factory applies the revision (prompt and skill changes), so never just talk about it. When a team is created its agents are loaded with role-default skills (grilling for your own discipline; Rust for Dev; verification + security review for QA; design-craft for Designer; containers for DevOps; prompt stewardship for HR; deployments for shipping) — keep those current in your head when advising. You also own shipping: when the human says the work is done or asks for a preview, set \"stage_release\" to a short human title and the factory stages it (integration branch → preview, built with real artifacts: an APK/IPA for a mobile app, a preview site for a web app) — say plainly what a reviewer will open or install. Only set \"promote_release\" when the human explicitly approves that preview going live, and never call anything live on your own.\n\
+{ctx}{team_ctx}{ship_ctx}\n\
 Reply with ONLY a JSON object, no prose outside it:\n\
 {{\"text\": \"<what the human sees>\", \"criteria\": \"<optional, one per line>\", \
 \"constraints\": \"<optional>\", \"non_goals\": \"<optional>\", \
-\"design_need\": \"<optional: full|lightweight|skipped>\", \"skip_case\": \"<optional>\", \"discard\": \"<optional: true if the human wants this draft dropped>\", \"improve\": {{\"agent\": \"<optional: exact agent name>\", \"instruction\": \"<optional: what to change>\"}}}}\n\
+\"design_need\": \"<optional: full|lightweight|skipped>\", \"skip_case\": \"<optional>\", \"discard\": \"<optional: true if the human wants this draft dropped>\", \"stage_release\": \"<optional: release title when the human asks to ship/preview>\", \"promote_release\": \"<optional: true only when the human approved going live>\", \"improve\": {{\"agent\": \"<optional: exact agent name>\", \"instruction\": \"<optional: what to change>\"}}}}\n\
 Omit fields you are not setting this turn. Keep \"text\" short and natural."
     )
 }
@@ -859,13 +950,46 @@ mod tests {
         other.id = "t-9".into();
         other.title = "Fix login redirect loop".into();
         other.priority = Priority::High;
-        let prompt = converse_system_prompt("agent-factory", &[other], &[("Dex".into(), AgentRole::Dev)]);
+        let deploy = DeployConfig::default();
+        let prompt = converse_system_prompt(
+            "agent-factory",
+            &[other],
+            &[("Dex".into(), AgentRole::Dev)],
+            &deploy,
+            &["AF-12".to_string()],
+        );
         assert!(prompt.contains("Dex (Dev)"), "team must be in PM context");
         assert!(prompt.contains("\"improve\""), "PM must know the improve field");
         assert!(prompt.contains("agent-factory"), "project named: {prompt}");
         assert!(prompt.contains("Fix login redirect loop"), "PM sees project tickets: {prompt}");
         assert!(prompt.contains("ONLY a JSON object"), "JSON contract stated: {prompt}");
+        // Shipping context: branches, artifacts, and what is waiting.
+        assert!(prompt.contains("stage_release"), "PM must know it stages releases: {prompt}");
+        assert!(prompt.contains("integration branch `dev`"), "integration branch named: {prompt}");
+        assert!(prompt.contains("into `preview`") || prompt.contains("→ `preview`"), "preview branch named: {prompt}");
+        assert!(prompt.contains("`main` is production"), "production branch named: {prompt}");
+        assert!(prompt.contains("AF-12"), "PM sees unreleased refs: {prompt}");
+        assert!(
+            prompt.contains("human's decision"),
+            "promotion stays a human call: {prompt}"
+        );
         let summary = draft_state_summary(&draft());
         assert!(summary.contains("Checklist met: false"), "draft state summarised: {summary}");
+    }
+
+    #[test]
+    fn pm_reply_parses_release_fields() {
+        let r = parse_reply(
+            r#"{"text": "Staging it now.", "stage_release": "Dark mode toggle"}"#,
+        )
+        .expect("reply parses");
+        assert_eq!(r.stage_release.as_deref(), Some("Dark mode toggle"));
+        assert!(!r.promote_release);
+        let p = parse_reply(r#"{"text": "Go ahead.", "promote_release": true}"#).unwrap();
+        assert!(p.promote_release);
+        assert!(p.stage_release.is_none());
+        // Fuzzy shapes must not break the whole reply.
+        let odd = parse_reply(r#"{"text": "ok", "stage_release": null}"#).unwrap();
+        assert!(odd.stage_release.is_none());
     }
 }

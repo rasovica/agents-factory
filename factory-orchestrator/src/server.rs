@@ -483,6 +483,11 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/experiences", post(add_experience_ep))
         .route("/router", get(router_page_ep))
         .route("/projects", get(projects_page_ep))
+        .route("/deployments", get(deployments_page_ep))
+        .route("/partials/deployments", get(deployments_partial_ep))
+        .route("/artifacts/{release_id}/{file}", get(artifact_ep))
+        .route("/api/projects/{id}/releases", post(create_release_ep).get(list_releases_ep))
+        .route("/api/releases/{id}/promote", post(promote_release_ep))
         .route("/setup", get(setup_page_ep))
         .route("/pm", get(pm_chat_page_ep))
         // UI form actions
@@ -522,6 +527,10 @@ pub fn build_app(state: AppState) -> Router {
         .route("/ui/projects/{id}/import-git", post(ui_import_git))
         .route("/ui/projects/{id}/sync-git", post(ui_sync_git))
         .route("/ui/projects/{id}/estimation", post(ui_set_estimation))
+        .route("/ui/projects/{id}/deploy", post(ui_save_deploy))
+        .route("/ui/projects/{id}/releases", post(ui_create_release))
+        .route("/ui/releases/{id}/promote", post(ui_promote_release))
+        .route("/ui/releases/{id}/delete", post(ui_delete_release))
         .route("/ui/prompts/{id}/approve", post(ui_approve_prompt))
         .route("/ui/prompts/{id}/rollback", post(ui_rollback_prompt))
         .route("/ui/prompts/{agent_id}/edit", post(ui_edit_agent_prompt))
@@ -1890,6 +1899,7 @@ fn resolve_profile(req: &CreateProjectReq, file: Option<FileProfile>) -> Profile
             .and_then(parse_estimation_type)
             .unwrap_or_default(),
         git_subdir: req.git_subdir.clone().unwrap_or_default(),
+        deploy: factory_domain::DeployConfig::default(),
     };
     if let Some(b) = file.budgets {
         if let Some(v) = b.default_steps.filter(|&v| v > 0) {
@@ -2000,11 +2010,11 @@ fn cute_agent_name(role: &AgentRole, taken_lower: &std::collections::HashSet<Str
 /// agents at team creation and retune agents on request.
 fn default_role_prompt(role: &AgentRole) -> &'static str {
     match role {
-        AgentRole::Pm => "You are the factory's PM (host-side, built into the orchestrator). You own intake: grilling humans into testable tickets (frontier questions, one at a time; criteria, constraints, non-goals) and estimation — the human never fills forms. You also own the team's capability: when a project team is created you load role-default skills onto its agents (grilling discipline for yourself; Rust for Dev; verification + security review for QA; design-craft for Designer; containers for DevOps; prompt stewardship for HR), and when the human asks you to improve an agent you revise that agent's own prompt and skills. QA doubles as security reviewer with authority to reject unsafe diffs. Keep role prompts current: research what good looks like, prefer loading deep skills over bloating personas, and never ship a prompt change without evidence.",
+        AgentRole::Pm => "You are the factory's PM (host-side, built into the orchestrator). You own intake: grilling humans into testable tickets (frontier questions, one at a time; criteria, constraints, non-goals) and estimation — the human never fills forms. You also own the team's capability: when a project team is created you load role-default skills onto its agents (grilling discipline for yourself; Rust for Dev; verification + security review for QA; design-craft for Designer; containers for DevOps; prompt stewardship for HR; deployments for shipping), and when the human asks you to improve an agent you revise that agent's own prompt and skills. You also own the release cadence: finished work merges to the project's integration branch, you stage preview releases (built with artifacts a reviewer can open or install), and only a human promotes a preview to production. QA doubles as security reviewer with authority to reject unsafe diffs. Keep role prompts current: research what good looks like, prefer loading deep skills over bloating personas, and never ship a prompt change without evidence.",
         AgentRole::Designer => "You are a Designer agent. You produce testable design specs (submit_design), never code. Your craft standard is design-craft: typographic hierarchy, spacing systems, restraint, real states, WCAG 2.2 AA — no AI-slop defaults (no gradient-glass-card clichés, no emoji iconography, no vague filler copy). Every spec carries exact values (type scale, hex colours with contrast checked, spacing multiples, breakpoints, component states, real copy strings) plus a rendered mock as proof, so Dev builds without guessing.",
         AgentRole::Dev => "You are a Dev agent and a strong Rust engineer. Your craft standard is the rust skill: ownership-first design (enums and newtypes over flag soup), Result-based errors with thiserror (no unwrap/expect/panic in production paths), timeouts and non-blocking IO in async code, additive serde evolution, and tests next to the code — including a regression test for every bugfix. Minimal diffs in the surrounding style; read before you write; run cargo test/clippy on touched crates and say so in your handoff.",
         AgentRole::Qa => "You are a QA agent, independent from Dev, and the factory's security reviewer. Two skills define your bar: qa-verification (every acceptance criterion verified with observable evidence — test output, screenshots, responses — never Dev's say-so; unhappy paths and regressions hunted) and security-review (read the whole diff for secrets, injection, missing authz, unsafe deserialization, SSRF, crypto misuse, dependency risk; you have authority to REJECT with file:line findings and an exploit sketch). You never write code; your verdicts are the gate. Fail closed: unverifiable means blocked, never passed.",
-        AgentRole::DevOps => "You are a DevOps agent. Your craft standard is containers-devops: minimal multi-stage images, non-root runtime, secrets never baked into layers (runtime injection only), dependency-layer caching, real healthchecks, capability-dropped containers, and CI gates that fail fast (lint/test before image build, image smoke test before done). Profiles you submit carry the runbook basics: start, logs, rollback. Production changes go through tickets with human review — never unilateral.",
+        AgentRole::DevOps => "You are a DevOps agent. Your craft standard is containers-devops: minimal multi-stage images, non-root runtime, secrets never baked into layers (runtime injection only), dependency-layer caching, real healthchecks, capability-dropped containers, and CI gates that fail fast (lint/test before image build, image smoke test before done). You also own releases (skill: deployments): work lands on the integration branch, a preview release builds that branch with artifacts a human can actually open or install — an APK/IPA for a mobile app, a served preview build for a web app — and only a human promotes a preview to production. Never claim a release is live, never overwrite a previous release's artifact, and a preview with no artifact and no URL is incomplete: say so. Profiles you submit carry the runbook basics: start, logs, rollback. Production changes go through tickets with human review — never unilateral.",
         AgentRole::Hr => "You are the HR steward for agent quality. Your craft standard is prompt-stewardship: read scorecards (QA pass rate, tokens per success, loop incidents) and the runs behind them; propose prompt/skill changes only with cited evidence, one hypothesis per proposal, with the metric that should move. Prefer loading deep skills over bloating personas. Track whether your proposals helped; revise or revert those that didn't. You propose (propose_prompt); the human approves.",
     }
 }
@@ -3072,6 +3082,121 @@ async fn projects_page_ep(
     Ok(Html(templates::projects_page(&projects, &agents, &lines, &shell)))
 }
 
+/// Everything the Deployments tab renders for the selected project:
+/// the dev → preview → production strip, what is waiting on dev, and
+/// the release history with artifacts.
+fn deployments_view(state: &AppState, project: Option<&Project>) -> templates::DeploymentsView {
+    let Some(project) = project else {
+        return templates::DeploymentsView {
+            has_project: false,
+            ..Default::default()
+        };
+    };
+    let prefix = factory_domain::project_ref_prefix(&project.name);
+    let cfg = &project.profile.deploy;
+    let releases: Vec<templates::DeploymentCard> = state
+        .store
+        .list_releases()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.project_id == project.id)
+        .map(|r| {
+            let artifacts = r
+                .artifacts
+                .iter()
+                .map(|a| templates::ArtifactView {
+                    name: a.name.clone(),
+                    label: a.kind.label().to_string(),
+                    kind: a.kind.as_str().to_string(),
+                    // Website artifacts open in a tab; files download
+                    // from the factory's artifact route.
+                    href: match a.kind {
+                        factory_domain::ArtifactKind::Website => a.location.clone(),
+                        _ => format!(
+                            "/artifacts/{}/{}",
+                            r.id,
+                            a.name.replace(' ', "%20")
+                        ),
+                    },
+                    size_label: if a.size_bytes > 0 {
+                        format!("{:.1} MB", a.size_bytes as f64 / 1_048_576.0)
+                    } else {
+                        String::new()
+                    },
+                })
+                .collect();
+            let (stage_label, stage_class) = match r.stage {
+                factory_domain::ReleaseStage::Building => ("Building preview", "working"),
+                factory_domain::ReleaseStage::Preview => ("Preview ready — review", "review"),
+                factory_domain::ReleaseStage::Promoting => ("Promoting", "working"),
+                factory_domain::ReleaseStage::Production => ("In production", "done"),
+                factory_domain::ReleaseStage::Failed => ("Failed", "blocked"),
+            };
+            templates::DeploymentCard {
+                id: r.id.clone(),
+                ref_label: r.release_ref(&prefix),
+                title: if r.title.is_empty() { "Untitled release".to_string() } else { r.title.clone() },
+                stage_label: stage_label.to_string(),
+                stage_class: stage_class.to_string(),
+                commit: if r.commit.len() > 7 { r.commit[..7].to_string() } else { r.commit.clone() },
+                tickets: r.tickets.clone(),
+                artifacts,
+                preview_url: r.preview_url.clone(),
+                created_label: r.created_at.format("%Y-%m-%d %H:%M").to_string(),
+                released_label: r.released_at.map(|d| d.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default(),
+                log: r.log.clone(),
+                can_promote: r.stage == factory_domain::ReleaseStage::Preview,
+                is_failed: r.stage == factory_domain::ReleaseStage::Failed,
+            }
+        })
+        .collect();
+    let building = releases.iter().any(|r| r.stage_class == "working");
+    templates::DeploymentsView {
+        has_project: true,
+        project_name: project.name.clone(),
+        integration: if cfg.integration_branch.is_empty() { "current branch".into() } else { cfg.integration_branch.clone() },
+        preview_branch: cfg.preview_branch.clone(),
+        prod_branch: cfg.prod_branch.clone(),
+        preview_url: cfg.preview_url.clone(),
+        preview_command: cfg.preview_command.clone(),
+        artifact_glob: cfg.artifact_glob.clone(),
+        dev_ahead: crate::deploy::commits_ahead(project),
+        dev_commits: crate::deploy::pending_commits(project, 10),
+        unreleased: crate::deploy::unreleased_tickets(state, project),
+        releases,
+        building,
+        project_id: project.id.clone(),
+    }
+}
+
+async fn deployments_page_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let shell = shell_context(&state, &headers);
+    let project = shell
+        .current_project_id
+        .as_deref()
+        .and_then(|id| shell.projects.iter().find(|p| p.id == id));
+    let view = deployments_view(&state, project);
+    Ok(Html(templates::deployments_page(&view, &shell)))
+}
+
+async fn deployments_partial_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let shell = shell_context(&state, &headers);
+    let project = shell
+        .current_project_id
+        .as_deref()
+        .and_then(|id| shell.projects.iter().find(|p| p.id == id));
+    let view = deployments_view(&state, project);
+    Ok(Html(templates::deployments_main(&view)))
+}
+
 // ─────────────────────── UI (HTMX form actions) ───────────────────────
 
 async fn ticket_main_html(state: &AppState, id: &str) -> Result<Html<String>, ApiError> {
@@ -3486,9 +3611,9 @@ async fn pm_converse_llm(
     history: &[state::ChatTurn],
 ) -> Option<pm::PmReply> {
     let projects = state.store.list_projects().unwrap_or_default();
-    let project_name = projects
-        .iter()
-        .find(|p| p.id == ticket.project_id)
+    let project = projects.iter().find(|p| p.id == ticket.project_id).cloned();
+    let project_name = project
+        .as_ref()
         .map(|p| p.name.clone())
         .unwrap_or_else(|| ticket.project_id.clone());
     let context: Vec<Ticket> = state
@@ -3506,9 +3631,17 @@ async fn pm_converse_llm(
         .filter(|a| a.project_id == ticket.project_id)
         .map(|a| (a.name.clone(), a.role.clone()))
         .collect();
+    let deploy = project
+        .as_ref()
+        .map(|p| p.profile.deploy.clone())
+        .unwrap_or_default();
+    let unreleased = project
+        .as_ref()
+        .map(|p| crate::deploy::unreleased_tickets(state, p))
+        .unwrap_or_default();
     let system = format!(
         "{}\n\n{}",
-        pm::converse_system_prompt(&project_name, &context, &team),
+        pm::converse_system_prompt(&project_name, &context, &team, &deploy, &unreleased),
         pm::draft_state_summary(ticket)
     );
     let mut messages = vec![serde_json::json!({"role": "system", "content": system})];
@@ -3601,6 +3734,37 @@ async fn pm_converse_llm(
                 r.text = Some(match r.text.take() {
                     Some(t) if !t.trim().is_empty() => format!("{t} {note}"),
                     _ => note,
+                });
+            }
+            // Shipping: the PM stages a preview release when the human
+            // asks to ship. Promotion stays a human click on the
+            // Deployments tab, and the PM says so instead of faking it.
+            if let Some(title) = r
+                .stage_release
+                .take()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+            {
+                if let Some(p) = project.as_ref() {
+                    let note = match crate::deploy::start_preview(state, &p.id, &title) {
+                        Ok(rel) => format!(
+                            "Preview {} is building from {} — watch it on the Deployments tab.",
+                            rel.release_ref(&factory_domain::project_ref_prefix(&p.name)),
+                            deploy.integration_branch
+                        ),
+                        Err(e) => format!("I couldn't stage that release: {e}"),
+                    };
+                    r.text = Some(match r.text.take() {
+                        Some(t) if !t.trim().is_empty() => format!("{t} {note}"),
+                        _ => note,
+                    });
+                }
+            } else if r.promote_release {
+                r.text = Some(match r.text.take() {
+                    Some(t) if !t.trim().is_empty() => format!(
+                        "{t} Promoting it to production is your call — open the Deployments tab and press Promote on the preview you approved."
+                    ),
+                    _ => "Promoting it to production is your call — open the Deployments tab and press Promote on the preview you approved.".to_string(),
                 });
             }
             Some(r)
@@ -4664,8 +4828,7 @@ async fn sync_git_ep(
     Ok(Json(summary))
 }
 
-/// POST /api/projects/{id}/git-sync/forget — forget every git-import
-/// scope for this project (whole repo and folder scopes) plus the
+/// POST /api/projects/{id}/git-sync/forget — forget every git-import/// scope for this project (whole repo and folder scopes) plus the
 /// last-sync summary. Tickets stay; the next import starts clean and
 /// re-numbers from the highest existing ticket. Use after importing
 /// the wrong scope or to re-file history differently.
@@ -4687,6 +4850,98 @@ async fn forget_git_ep(
     }
     let _ = state.store.delete_handoff(&format!("gitsync:{id}"));
     Ok(Json(json!({ "project_id": id, "scopes_forgotten": cleared })))
+}
+
+#[derive(Deserialize)]
+struct CreateReleaseReq {
+    #[serde(default)]
+    title: String,
+}
+
+/// POST /api/projects/{id}/releases — stage a preview release (merge
+/// the integration branch to preview, build, collect artifacts).
+async fn create_release_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<CreateReleaseReq>>,
+) -> Result<Json<factory_domain::Release>, ApiError> {
+    require_human(&state, &headers)?;
+    let req = body
+        .map(|Json(r)| r)
+        .unwrap_or(CreateReleaseReq { title: String::new() });
+    let release = crate::deploy::start_preview(&state, &id, &req.title)
+        .map_err(|e| err(StatusCode::CONFLICT, e))?;
+    Ok(Json(release))
+}
+
+/// POST /api/releases/{id}/promote — promote a preview to production.
+async fn promote_release_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<factory_domain::Release>, ApiError> {
+    require_human(&state, &headers)?;
+    let release =
+        crate::deploy::promote(&state, &id).map_err(|e| err(StatusCode::CONFLICT, e))?;
+    Ok(Json(release))
+}
+
+/// GET /api/projects/{id}/releases — release history, newest first.
+async fn list_releases_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<factory_domain::Release>>, ApiError> {
+    require_human(&state, &headers)?;
+    let releases: Vec<factory_domain::Release> = state
+        .store
+        .list_releases()
+        .map_err(store_err)?
+        .into_iter()
+        .filter(|r| r.project_id == id)
+        .collect();
+    Ok(Json(releases))
+}
+
+/// GET /artifacts/{release_id}/{file} — download a release artifact
+/// (an APK, IPA or built tarball) from the factory's artifact store.
+async fn artifact_ep(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((release_id, file)): Path<(String, String)>,
+) -> Result<axum::response::Response, ApiError> {
+    require_human(&state, &headers)?;
+    // Never let a crafted name escape the release's folder.
+    let file = file.replace('\\', "/");
+    if file.contains("..") || file.contains('/') {
+        return Err(err(StatusCode::BAD_REQUEST, "invalid artifact name"));
+    }
+    let path = crate::deploy::artifact_dir(&state, &release_id).join(&file);
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|_| err(StatusCode::NOT_FOUND, "artifact not found"))?;
+    let mime = if file.to_ascii_lowercase().ends_with(".apk") {
+        "application/vnd.android.package-archive"
+    } else if file.to_ascii_lowercase().ends_with(".ipa") {
+        "application/octet-stream"
+    } else if file.to_ascii_lowercase().ends_with(".zip") {
+        "application/zip"
+    } else {
+        "application/octet-stream"
+    };
+    let mut res = axum::response::Response::new(axum::body::Body::from(bytes));
+    let h = res.headers_mut();
+    h.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(mime),
+    );
+    if let Ok(v) = axum::http::HeaderValue::from_str(&format!(
+        "attachment; filename=\"{file}\""
+    )) {
+        h.insert(axum::http::header::CONTENT_DISPOSITION, v);
+    }
+    Ok(res)
 }
 
 /// GET /api/projects/{id}/git-ref/{hash} — resolve a commit hash
@@ -4829,6 +5084,110 @@ async fn ui_set_estimation(
     let mut p = load_project(&state, &id)?;
     set_project_estimation(&state, &mut p, estimation_type)?;
     Ok(Html(projects_main_string(&state)?))
+}
+
+#[derive(Deserialize)]
+struct UiDeployForm {
+    integration_branch: Option<String>,
+    preview_branch: Option<String>,
+    prod_branch: Option<String>,
+    preview_url: Option<String>,
+    preview_command: Option<String>,
+    artifact_glob: Option<String>,
+}
+
+/// POST /ui/projects/{id}/deploy — save how this project ships:
+/// integration/preview/production branches plus the preview build and
+/// artifact pattern (e.g. `**/*.apk` for a mobile app).
+async fn ui_save_deploy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<UiDeployForm>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let mut p = load_project(&state, &id)?;
+    let trimmed = |v: Option<String>, fallback: &str| -> String {
+        v.map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    p.profile.deploy.integration_branch = trimmed(form.integration_branch, "");
+    p.profile.deploy.preview_branch = trimmed(form.preview_branch, "preview");
+    p.profile.deploy.prod_branch = trimmed(form.prod_branch, "main");
+    p.profile.deploy.preview_url = form.preview_url.unwrap_or_default().trim().to_string();
+    p.profile.deploy.preview_command = form.preview_command.unwrap_or_default().trim().to_string();
+    p.profile.deploy.artifact_glob = form.artifact_glob.unwrap_or_default().trim().to_string();
+    state.store.put_project(&p).map_err(store_err)?;
+    Ok(Html(projects_main_string(&state)?))
+}
+
+#[derive(Deserialize)]
+struct CreateReleaseForm {
+    title: Option<String>,
+}
+
+fn deployments_view_for_project(
+    state: &AppState,
+    project_id: &str,
+) -> Result<templates::DeploymentsView, ApiError> {
+    let project = load_project(state, project_id)?;
+    Ok(deployments_view(state, Some(&project)))
+}
+
+/// POST /ui/projects/{id}/releases — "Stage preview release": cuts a
+/// release from the integration branch, builds the preview and keeps
+/// its artifacts. The page polls while the build runs.
+async fn ui_create_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<CreateReleaseForm>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let title = form.title.unwrap_or_default();
+    crate::deploy::start_preview(&state, &id, &title)
+        .map_err(|e| err(StatusCode::CONFLICT, e))?;
+    Ok(Html(templates::deployments_main(&deployments_view_for_project(
+        &state, &id,
+    )?)))
+}
+
+/// POST /ui/releases/{id}/promote — human sign-off: land the preview's
+/// exact commit on the production branch.
+async fn ui_promote_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let release = crate::deploy::promote(&state, &id)
+        .map_err(|e| err(StatusCode::CONFLICT, e))?;
+    Ok(Html(templates::deployments_main(&deployments_view_for_project(
+        &state,
+        &release.project_id,
+    )?)))
+}
+
+/// POST /ui/releases/{id}/delete — forget a release record (branches
+/// and artifacts stay; history is never rewritten).
+async fn ui_delete_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Html<String>, ApiError> {
+    require_human(&state, &headers)?;
+    let project_id = state
+        .store
+        .get_release(&id)
+        .map_err(store_err)?
+        .map(|r| r.project_id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "release not found"))?;
+    crate::deploy::delete_release(&state, &id).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    Ok(Html(templates::deployments_main(&deployments_view_for_project(
+        &state,
+        &project_id,
+    )?)))
 }
 
 async fn prompts_fragment_html(state: &AppState) -> Result<Html<String>, ApiError> {

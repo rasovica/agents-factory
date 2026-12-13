@@ -88,6 +88,24 @@ legend{font-weight:600;padding:0 .35rem}
 .radio-row input{width:auto;min-height:auto;accent-color:var(--accent)}
 .import-subdir{width:15rem;margin:0 .5rem 0 0}
 .tref{font-family:var(--font-mono);font-size:.8em;font-weight:600;color:var(--accent);letter-spacing:.02em}
+.release-strip{list-style:none;display:flex;flex-wrap:wrap;gap:.75rem;margin:.5rem 0 1rem;padding:0}
+.release-strip .strip-step{flex:1 1 14rem;display:flex;flex-direction:column;gap:.35rem;background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--line-strong);border-radius:8px;padding:.6rem .8rem}
+.release-strip .strip-step:last-child{border-left-color:var(--ok)}
+.release-strip .strip-step:nth-child(2){border-left-color:var(--accent)}
+.dev-commits{list-style:none;margin:.4rem 0;padding:0;font-size:.9rem}
+.dev-commits li{margin:.2rem 0}
+.dev-commits code,.release-card code{font-family:var(--font-mono);font-size:.85em;color:var(--accent)}
+.release-form{margin-top:.6rem}
+.release-form input{max-width:30rem}
+.release-card{margin-bottom:1rem}
+.release-artifacts{list-style:none;margin:.3rem 0;padding:0}
+.release-artifacts li{margin:.2rem 0}
+.release-log{margin:.5rem 0 0}
+.release-log pre{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--bg-deep);border:1px solid var(--line);border-radius:6px;padding:.6rem .75rem;max-height:18rem;overflow:auto;font-size:.8rem}
+.deploy-settings{margin:.75rem 0 0;border-top:1px solid var(--line);padding-top:.5rem}
+.deploy-settings summary{cursor:pointer;font-weight:600;min-height:2.5rem;display:flex;align-items:center}
+.deploy-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(16rem,1fr));gap:.25rem 1rem;margin:.5rem 0}
+.deploy-grid input{max-width:none}
 .ticket-desc{white-space:pre-wrap;overflow-wrap:anywhere}
 .board{display:grid;grid-template-columns:repeat(5,minmax(13rem,1fr));gap:.85rem;align-items:stretch;overflow-x:auto;flex:1;min-height:0;padding-bottom:.25rem}
 .setup{border:1px solid var(--line-strong);border-left:3px solid var(--accent);background:var(--panel);border-radius:8px;padding:.85rem 1.1rem;margin:0}
@@ -353,7 +371,7 @@ pub fn page(title: &str, current: &str, next: &str, body: &str, shell: &ShellCon
   <div class="bar">
     <a class="brand" href="/">agent-factory</a>
     <nav class="primary" aria-label="Primary">
-      {}{}{}{}{}
+      {}{}{}{}{}{}
     </nav>
     {}
   </div>
@@ -368,6 +386,7 @@ pub fn page(title: &str, current: &str, next: &str, body: &str, shell: &ShellCon
         esc(title),
         nav_link("/pm", "PM chat", current),
         nav_link("/", "Board", current),
+        nav_link("/deployments", "Deployments", current),
         nav_link("/agents", "Agents", current),
         nav_link("/router", "Router", current),
         nav_link("/projects", "Projects", current),
@@ -1870,6 +1889,240 @@ fn team_complete(p: &Project, agents: &[Agent]) -> bool {
     team_counts(p, agents).iter().all(|(_, n)| *n > 0)
 }
 
+/// One release row on the Deployments tab.
+pub struct DeploymentCard {
+    pub id: String,
+    pub ref_label: String,
+    pub title: String,
+    pub stage_label: String,
+    pub stage_class: String,
+    pub commit: String,
+    pub tickets: Vec<String>,
+    pub artifacts: Vec<ArtifactView>,
+    pub preview_url: String,
+    pub created_label: String,
+    pub released_label: String,
+    pub log: String,
+    pub can_promote: bool,
+    pub is_failed: bool,
+}
+
+/// A release artifact as the tab links it: preview site, APK, IPA, file.
+pub struct ArtifactView {
+    pub name: String,
+    pub label: String,
+    pub kind: String,
+    pub href: String,
+    pub size_label: String,
+}
+
+#[derive(Default)]
+pub struct DeploymentsView {
+    pub has_project: bool,
+    pub project_id: String,
+    pub project_name: String,
+    pub integration: String,
+    pub preview_branch: String,
+    pub prod_branch: String,
+    pub preview_url: String,
+    pub preview_command: String,
+    pub artifact_glob: String,
+    pub dev_ahead: usize,
+    pub dev_commits: Vec<(String, String)>,
+    pub unreleased: Vec<String>,
+    pub releases: Vec<DeploymentCard>,
+    pub building: bool,
+}
+
+/// The Deployments tab body: the dev → preview → production strip,
+/// what is waiting on dev, and every release with its artifacts.
+pub fn deployments_main(v: &DeploymentsView) -> String {
+    if !v.has_project {
+        return r##"<div id="deployments-main"><h1>Deployments</h1>
+<p class="meta">Pick a project in the topbar to see its previews and releases. A project ships on three branches: work lands on its integration branch, a release builds a preview (with an APK or a preview URL you can open), and promoting it lands the same commit on production.</p></div>"##
+            .to_string();
+    }
+    let poll = if v.building {
+        r##" hx-get="/partials/deployments" hx-trigger="every 4s" hx-swap="outerHTML""##
+    } else {
+        ""
+    };
+    let dev_commits = if v.dev_commits.is_empty() {
+        r##"<li class="meta">No commits ahead of production.</li>"##.to_string()
+    } else {
+        v.dev_commits
+            .iter()
+            .map(|(sha, subject)| {
+                format!(
+                    r##"<li><code>{}</code> {}</li>"##,
+                    esc(sha),
+                    esc(subject)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    };
+    let unreleased = if v.unreleased.is_empty() {
+        r##"<p class="meta">Every ticket the factory finished is already in a release.</p>"##.to_string()
+    } else {
+        // Newest first, capped: a long history must not push the release
+        // form off the page.
+        let recent: Vec<String> = v
+            .unreleased
+            .iter()
+            .rev()
+            .take(12)
+            .map(|r| format!(r##"<span class="chip">{}</span>"##, esc(r)))
+            .collect();
+        let more = v.unreleased.len().saturating_sub(12);
+        let more_html = if more > 0 {
+            format!(r##" <span class="meta">+{more} more</span>"##)
+        } else {
+            String::new()
+        };
+        format!(
+            r##"<p class="meta">{} finished ticket(s) waiting for a release — newest: {}{}</p>"##,
+            v.unreleased.len(),
+            recent.join(""),
+            more_html
+        )
+    };
+    let stage_hint = if v.building {
+        "Building the preview — this page refreshes itself."
+    } else {
+        "Stage a release to build a preview from the integration branch."
+    };
+    let mut cards = String::new();
+    if v.releases.is_empty() {
+        cards.push_str(r##"<p class="meta">No releases yet. Finish a ticket, then stage its preview above.</p>"##);
+    }
+    for r in &v.releases {
+        let tickets = if r.tickets.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r##"<p class="meta">Tickets: {}</p>"##,
+                r.tickets
+                    .iter()
+                    .map(|t| format!(r##"<span class="chip">{}</span>"##, esc(t)))
+                    .collect::<Vec<_>>()
+                    .join("")
+            )
+        };
+        let preview_link = if r.preview_url.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r##"<p class="meta"><a href="{}" target="_blank" rel="noopener">Open preview site</a></p>"##,
+                esc(&r.preview_url)
+            )
+        };
+        let mut artifacts = String::new();
+        for a in &r.artifacts {
+            let size = if a.size_label.is_empty() {
+                String::new()
+            } else {
+                format!(r##" <span class="meta">({})</span>"##, esc(&a.size_label))
+            };
+            artifacts.push_str(&format!(
+                r##"<li><span class="chip chip-{}">{}</span> <a href="{}" target="_blank" rel="noopener">{}</a>{}</li>"##,
+                esc(&a.kind),
+                esc(&a.label),
+                esc(&a.href),
+                esc(&a.name),
+                size
+            ));
+        }
+        let artifacts_html = if artifacts.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r##"<h4 class="meta">Artifacts</h4><ul class="release-artifacts">{artifacts}</ul>"##
+            )
+        };
+        let promote = if r.can_promote {
+            format!(
+                r##"<form hx-post="/ui/releases/{id}/promote" hx-target="#deployments-main" hx-swap="outerHTML"><button class="primary" id="btn-promote-{id}" type="submit">Promote to production</button></form>"##,
+                id = r.id
+            )
+        } else if r.is_failed {
+            r##"<span class="meta">Fix the cause, then stage a new release.</span>"##.to_string()
+        } else if r.stage_class == "done" {
+            format!(
+                r##"<span class="meta">Live since {}</span>"##,
+                esc(&r.released_label)
+            )
+        } else {
+            String::new()
+        };
+        let log = if r.log.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r##"<details class="release-log"><summary>Build log</summary><pre>{}</pre></details>"##,
+                esc(&r.log)
+            )
+        };
+        cards.push_str(&format!(
+            r##"<article class="card release-card">
+<h3><span class="tref">{ref_label}</span> {title} <span class="chip chip-{stage_class}">{stage_label}</span></h3>
+<p class="meta">Commit <code>{commit}</code> · staged {created}</p>
+{tickets}{preview_link}{artifacts_html}
+<div class="actions">{promote}<form hx-post="/ui/releases/{id}/delete" hx-target="#deployments-main" hx-swap="outerHTML"><button class="danger" id="btn-release-delete-{id}" type="submit">Forget release</button></form></div>
+{log}
+</article>"##,
+            ref_label = esc(&r.ref_label),
+            title = esc(&r.title),
+            stage_class = esc(&r.stage_class),
+            stage_label = esc(&r.stage_label),
+            commit = esc(&r.commit),
+            created = esc(&r.created_label),
+            tickets = tickets,
+            preview_link = preview_link,
+            artifacts_html = artifacts_html,
+            promote = promote,
+            id = r.id,
+            log = log,
+        ));
+    }
+    format!(
+        r##"<div id="deployments-main"{poll}>
+<h1>Deployments — {project}</h1>
+<ol class="release-strip" aria-label="Release stages">
+<li class="strip-step"><span class="chip">Dev</span><span class="meta">{integration} · {ahead} commit(s) unreleased</span></li>
+<li class="strip-step"><span class="chip chip-run">Preview</span><span class="meta">{preview_branch} · {stage_hint}</span></li>
+<li class="strip-step"><span class="chip chip-done">Production</span><span class="meta">{prod_branch} · promotion is a human call</span></li>
+</ol>
+<section class="card"><h2>On dev, not released yet</h2>
+{unreleased}
+<ul class="dev-commits">{dev_commits}</ul>
+<form class="release-form" hx-post="/ui/projects/{project_id}/releases" hx-target="#deployments-main" hx-swap="outerHTML">
+<label for="release-title">Release title (what a reviewer will read)</label>
+<input id="release-title" name="title" type="text" autocomplete="off" placeholder="e.g. Category filter and header polish">
+<button class="primary" id="btn-stage-release" type="submit">Stage preview release</button>
+<p class="meta">Stages a preview from <code>{integration}</code> on <code>{preview_branch}</code>, runs the preview command and keeps its artifacts (APK, IPA, build output). Nothing reaches <code>{prod_branch}</code> until you promote it.</p>
+</form></section>
+<h2>Releases</h2>
+{cards}
+</div>"##,
+        poll = poll,
+        project = esc(&v.project_name),
+        integration = esc(&v.integration),
+        preview_branch = esc(&v.preview_branch),
+        prod_branch = esc(&v.prod_branch),
+        ahead = v.dev_ahead,
+        stage_hint = stage_hint,
+        unreleased = unreleased,
+        dev_commits = dev_commits,
+        project_id = esc(&v.project_id),
+        cards = cards,
+    )
+}
+
+pub fn deployments_page(v: &DeploymentsView, shell: &ShellContext) -> String {
+    page("Deployments", "/deployments", "/deployments", &deployments_main(v), shell)
+}
+
 pub fn projects_main(
     projects: &[Project],
     agents: &[Agent],
@@ -1914,6 +2167,26 @@ pub fn projects_main(
 <p class="meta">DevOps profiler inspects the repo (on the project's latest ticket) and proposes profile changes for your confirmation. A committed <code>.factory/profile.toml</code> is loaded automatically at onboarding instead.</p>
 <p class="meta">Import git history reads this repo's log and files each stretch of work as a numbered ticket (LD-42-style refs from the project acronym; same-topic commits cluster into one, keeping the real commit dates). <strong>Sync git</strong> re-scans later (the remembered folder scope): every commit without a ticket gets one, numbered next — including commits other apps landed since. Tracked commits are skipped, and each one carries its ticket ref as a <strong>git note</strong> (<code>git log --show-notes</code>) — non-destructive, history is never rewritten. In a monorepo, name the app's folder to import just that part.</p>
 <p class="meta">Estimation: T-shirt (S=2, M=5, L=13) or fine-grained Fibonacci (1, 2, 3, 5, 8, 13, 21, 34, 55, 89). Switching migrates this project's ticket sizes to the shared numeric scale.</p>
+<details class="deploy-settings"><summary>Deploy settings — dev → preview → production</summary>
+<form hx-post="/ui/projects/{id}/deploy" hx-target="#projects-main" hx-swap="outerHTML">
+<div class="deploy-grid">
+<label for="dep-int-{id}">Integration branch (finished work)</label>
+<input id="dep-int-{id}" name="integration_branch" type="text" autocomplete="off" value="{dep_int}" placeholder="dev">
+<label for="dep-prev-{id}">Preview branch</label>
+<input id="dep-prev-{id}" name="preview_branch" type="text" autocomplete="off" value="{dep_prev}" placeholder="preview">
+<label for="dep-prod-{id}">Production branch</label>
+<input id="dep-prod-{id}" name="prod_branch" type="text" autocomplete="off" value="{dep_prod}" placeholder="main">
+<label for="dep-url-{id}">Preview URL (website preview, TestFlight link…)</label>
+<input id="dep-url-{id}" name="preview_url" type="url" autocomplete="off" value="{dep_url}" placeholder="https://preview.example.com">
+<label for="dep-cmd-{id}">Preview build command (optional)</label>
+<input id="dep-cmd-{id}" name="preview_command" type="text" autocomplete="off" value="{dep_cmd}" placeholder="npm run build">
+<label for="dep-glob-{id}">Artifact pattern (APK/IPA/build output)</label>
+<input id="dep-glob-{id}" name="artifact_glob" type="text" autocomplete="off" value="{dep_glob}" placeholder="app/build/outputs/apk/release/*.apk">
+</div>
+<button type="submit" id="btn-save-deploy-{id}">Save deploy settings</button>
+<p class="meta">Finished tickets merge to the integration branch. A release builds the preview branch (command + artifacts) for review on the <a href="/deployments">Deployments tab</a>; promoting merges that exact commit to production. Nothing is force-pushed and no history is rewritten.</p>
+</form>
+</details>
 </article>"##,
             name = esc(&p.name),
             path = esc(&p.path),
@@ -1925,6 +2198,12 @@ pub fn projects_main(
             git_line_html = git_line_html,
             est_t = est_t,
             est_f = est_f,
+            dep_int = esc(&p.profile.deploy.integration_branch),
+            dep_prev = esc(&p.profile.deploy.preview_branch),
+            dep_prod = esc(&p.profile.deploy.prod_branch),
+            dep_url = esc(&p.profile.deploy.preview_url),
+            dep_cmd = esc(&p.profile.deploy.preview_command),
+            dep_glob = esc(&p.profile.deploy.artifact_glob),
             id = p.id,
         ));
     }
@@ -2007,6 +2286,7 @@ mod tests {
                 model_policy: ModelPolicy::default(),
                 estimation_type: EstimationType::TShirt,
                 git_subdir: String::new(),
+                deploy: factory_domain::DeployConfig::default(),
             },
         };
         let t = fixture_ticket();
@@ -2036,6 +2316,15 @@ mod tests {
             router_page(&[], &[], &[], (0, 0, 0.0), &shell),
             projects_page(&[project.clone()], &[], &std::collections::HashMap::new(), &shell),
             setup_page(None, &shell),
+            deployments_page(&DeploymentsView {
+                has_project: true,
+                project_id: project.id.clone(),
+                project_name: "proj".into(),
+                integration: "dev".into(),
+                preview_branch: "preview".into(),
+                prod_branch: "main".into(),
+                ..Default::default()
+            }, &shell),
         ];
         for html in &pages {
             assert!(html.contains("<html lang=\"en\">"), "missing lang");

@@ -11,7 +11,7 @@ use redb::{Database, ReadableTable, TableDefinition};
 
 use factory_domain::{
     Account, Agent, AgentExperience, ChatMessage, Design, PmLogMessage, Project, PromptVersion,
-    Run, RunEvent, Ticket, UsageRecord, EXPERIENCE_CHAR_BUDGET,
+    Release, Run, RunEvent, Ticket, UsageRecord, EXPERIENCE_CHAR_BUDGET,
 };
 
 const TICKETS: TableDefinition<&str, &[u8]> = TableDefinition::new("tickets");
@@ -31,6 +31,9 @@ const CHAT: TableDefinition<&str, &[u8]> = TableDefinition::new("ticket_chat");
 const PM_LOG: TableDefinition<&str, &[u8]> = TableDefinition::new("pm_log");
 /// agent_id -> Vec<AgentExperience> JSON (the agent's own notebook).
 const EXPERIENCES: TableDefinition<&str, &[u8]> = TableDefinition::new("agent_experiences");
+/// release_id -> Release JSON (the deployments tab: previews and
+/// their promotion to production).
+const RELEASES: TableDefinition<&str, &[u8]> = TableDefinition::new("releases");
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -81,6 +84,7 @@ impl Store {
             let _ = write.open_table(CHAT).map_err(|e| StoreError::Redb(e.to_string()))?;
             let _ = write.open_table(PM_LOG).map_err(|e| StoreError::Redb(e.to_string()))?;
             let _ = write.open_table(EXPERIENCES).map_err(|e| StoreError::Redb(e.to_string()))?;
+            let _ = write.open_table(RELEASES).map_err(|e| StoreError::Redb(e.to_string()))?;
         }
         write.commit().map_err(|e| StoreError::Redb(e.to_string()))?;
         Ok(Store { db })
@@ -596,6 +600,29 @@ impl Store {
 
     pub fn ticket_created_at(&self, id: &str) -> Result<Option<DateTime<Utc>>> {
         Ok(self.get_ticket(id)?.map(|t| t.created_at))
+    }
+
+    // ── releases (deployments) ──
+    pub fn put_release(&self, r: &Release) -> Result<()> {
+        self.put(RELEASES, &r.id, &enc(r)?)
+    }
+    pub fn get_release(&self, id: &str) -> Result<Option<Release>> {
+        Ok(match self.get(RELEASES, id)? {
+            Some(b) => Some(dec(&b)?),
+            None => None,
+        })
+    }
+    pub fn list_releases(&self) -> Result<Vec<Release>> {
+        let mut out: Vec<Release> = self
+            .list(RELEASES)?
+            .into_iter()
+            .map(|(_, b)| dec(&b))
+            .collect::<Result<Vec<_>>>()?;
+        out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(out)
+    }
+    pub fn delete_release(&self, id: &str) -> Result<()> {
+        self.delete(RELEASES, id)
     }
 
     #[allow(dead_code)]

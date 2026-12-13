@@ -673,8 +673,16 @@ fn set_blocked(state: &AppState, ticket: &mut Ticket, run_id: &str, reason: &str
 
 pub(crate) fn merge_and_finish(state: &AppState, ticket: &Ticket, run_id: &str) {
     if let Ok(Some(p)) = state.store.get_project(&ticket.project_id) {
-        match gitdrv::merge_branch(std::path::Path::new(&p.path), &ticket.id) {
-            Ok(_) => log_event(state, &ticket.id, run_id, RunEventKind::StageChanged, "merged to mirror main", true),
+        let target = p.profile.deploy.integration_branch.clone();
+        match gitdrv::merge_branch(std::path::Path::new(&p.path), &ticket.id, Some(&target)) {
+            Ok(_) => log_event(
+                state,
+                &ticket.id,
+                run_id,
+                RunEventKind::StageChanged,
+                &format!("merged to {}", if target.is_empty() { "mirror main" } else { &target }),
+                true,
+            ),
             Err(e) => log_event(state, &ticket.id, run_id, RunEventKind::Error, &format!("merge failed: {e}"), true),
         }
     }
@@ -914,6 +922,7 @@ mod tests {
             model_policy: factory_domain::ModelPolicy::default(),
             estimation_type: factory_domain::EstimationType::TShirt,
             git_subdir: String::new(),
+            deploy: factory_domain::DeployConfig::default(),
         };
         state
             .store

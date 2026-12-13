@@ -321,6 +321,194 @@ pub struct Profile {
     /// git button only ever scans that app's commits.
     #[serde(default)]
     pub git_subdir: String,
+    #[serde(default)]
+    pub deploy: DeployConfig,
+}
+
+/// How a project's work travels from Done to live: agent work lands on
+/// the integration branch, a release stages it on the preview branch
+/// (with artifacts a human can look at), and promoting the release
+/// lands it on the production branch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeployConfig {
+    /// Where finished tickets are merged ("dev"). Empty = whatever
+    /// branch the repo is on (legacy behaviour).
+    #[serde(default = "default_integration_branch")]
+    pub integration_branch: String,
+    /// Branch a preview release is cut onto ("preview").
+    #[serde(default = "default_preview_branch")]
+    pub preview_branch: String,
+    /// Branch production lands on ("main").
+    #[serde(default = "default_prod_branch")]
+    pub prod_branch: String,
+    /// Where the preview deployment is reachable (website preview URL,
+    /// TestFlight link, …). Blank = no URL to show.
+    #[serde(default)]
+    pub preview_url: String,
+    /// Command that builds the preview (e.g. "npm run build"). Run in
+    /// the repo on the preview branch; its output is the release log.
+    #[serde(default)]
+    pub preview_command: String,
+    /// Glob of build artifacts to keep for the release (e.g.
+    /// "app/build/outputs/apk/release/*.apk"). Files are copied into
+    /// the factory's artifact store and linked from the deployments tab.
+    #[serde(default)]
+    pub artifact_glob: String,
+}
+
+impl Default for DeployConfig {
+    fn default() -> Self {
+        DeployConfig {
+            integration_branch: default_integration_branch(),
+            preview_branch: default_preview_branch(),
+            prod_branch: default_prod_branch(),
+            preview_url: String::new(),
+            preview_command: String::new(),
+            artifact_glob: String::new(),
+        }
+    }
+}
+
+fn default_integration_branch() -> String {
+    "dev".to_string()
+}
+
+fn default_preview_branch() -> String {
+    "preview".to_string()
+}
+
+fn default_prod_branch() -> String {
+    "main".to_string()
+}
+
+/// Where a release currently sits. Dev is not a stored stage: the
+/// deployments page shows the integration branch's unreleased commits
+/// as the Dev column, and releases are created at Preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReleaseStage {
+    /// Preview build running (merge to the preview branch + command).
+    Building,
+    /// Preview is up and waiting for a human: review it, then promote.
+    Preview,
+    /// Promotion running (merge preview → production + command).
+    Promoting,
+    /// Live on the production branch.
+    Production,
+    /// The preview build or the promotion failed; the log says why.
+    Failed,
+}
+
+impl ReleaseStage {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ReleaseStage::Building => "building",
+            ReleaseStage::Preview => "preview",
+            ReleaseStage::Promoting => "promoting",
+            ReleaseStage::Production => "production",
+            ReleaseStage::Failed => "failed",
+        }
+    }
+}
+
+/// One artifact a release produced. Kind decides how the deployments
+/// tab links it: a website preview opens in a new tab, a built app
+/// (APK, IPA, tarball) downloads from the factory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArtifactKind {
+    /// The preview deployment URL itself.
+    Website,
+    /// An Android package.
+    Apk,
+    /// iOS package.
+    Ipa,
+    /// Anything else built by the preview command.
+    File,
+}
+
+impl ArtifactKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ArtifactKind::Website => "website",
+            ArtifactKind::Apk => "apk",
+            ArtifactKind::Ipa => "ipa",
+            ArtifactKind::File => "file",
+        }
+    }
+
+    /// Label for the download/open link, so a reviewer knows what they
+    /// are about to fetch ("APK", "IPA", "Preview site", …).
+    pub fn label(&self) -> &'static str {
+        match self {
+            ArtifactKind::Website => "Preview site",
+            ArtifactKind::Apk => "APK",
+            ArtifactKind::Ipa => "IPA",
+            ArtifactKind::File => "Build artifact",
+        }
+    }
+
+    /// Guessed from a file name or URL: mobile packages first, a URL
+    /// counts as the website preview.
+    pub fn guess(artifact: &str) -> ArtifactKind {
+        let lower = artifact.to_ascii_lowercase();
+        if lower.ends_with(".apk") {
+            ArtifactKind::Apk
+        } else if lower.ends_with(".ipa") {
+            ArtifactKind::Ipa
+        } else if lower.starts_with("http://") || lower.starts_with("https://") {
+            ArtifactKind::Website
+        } else {
+            ArtifactKind::File
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseArtifact {
+    pub name: String,
+    pub kind: ArtifactKind,
+    /// Public URL (preview site) or a factory download path for files.
+    pub location: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    pub id: String,
+    pub project_id: String,
+    /// Per-project release number: the deployments page shows
+    /// `LD-R3` next to tickets (`LD-42`) of the same project.
+    pub number: u64,
+    pub stage: ReleaseStage,
+    /// Commit being released (the integration branch head when the
+    /// release was cut).
+    pub commit: String,
+    /// Production branch head the release diverges from, so the tab
+    /// can say how much is unreleased.
+    pub base_commit: String,
+    /// Ticket refs included in this release (`LD-41`, `LD-42`, …).
+    pub tickets: Vec<String>,
+    /// One-line summary a human or the PM wrote for the release.
+    pub title: String,
+    pub preview_url: String,
+    pub artifacts: Vec<ReleaseArtifact>,
+    /// Preview/promotion command output (trimmed to the useful tail).
+    pub log: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    /// When the release first reached production, if it did.
+    pub released_at: Option<DateTime<Utc>>,
+}
+
+impl Release {
+    /// Human label, e.g. "LD-R3"; empty until numbered.
+    pub fn release_ref(&self, prefix: &str) -> String {
+        if self.number == 0 || prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{prefix}-R{}", self.number)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]

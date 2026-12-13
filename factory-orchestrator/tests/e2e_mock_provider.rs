@@ -328,9 +328,21 @@ async fn e2e_mock_provider_full_flow() {
     make_ready(&client, &base, &t1, true).await;
     let s1 = wait_stage(&client, &base, &t1, &["Done"], 180).await;
     assert_eq!(s1.to_ascii_lowercase(), "done");
+    // Finished work lands on the project's integration branch (the
+    // DeployConfig default, "dev"), never straight on the repo's
+    // current branch — and the human's checkout is not switched.
     let hello = repo.join("hello.txt");
-    assert!(hello.exists(), "merged hello.txt missing in repo after Done");
-    assert!(std::fs::read_to_string(&hello).unwrap().contains("hello from dev"));
+    assert!(!hello.exists(), "main working tree must not receive agent work directly");
+    let on_dev = std::process::Command::new("git")
+        .args(["-C", &repo.display().to_string(), "show", "dev:hello.txt"])
+        .output()
+        .expect("git show runs");
+    assert!(
+        on_dev.status.success(),
+        "merged hello.txt missing on dev after Done: {}",
+        String::from_utf8_lossy(&on_dev.stderr)
+    );
+    assert!(String::from_utf8_lossy(&on_dev.stdout).contains("hello from dev"));
 
     // ── Phase 2: secret planted in worktree → blocked, provider never sees it.
     let t2 = create_ticket(&client, &base, &project_id, "secret trap").await;

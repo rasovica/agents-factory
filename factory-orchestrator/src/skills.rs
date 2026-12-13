@@ -45,6 +45,10 @@ const SKILL_FILES: &[(&str, &str)] = &[
         "prompt-stewardship",
         include_str!("../skills/prompt-stewardship/SKILL.md"),
     ),
+    (
+        "deployments",
+        include_str!("../skills/deployments/SKILL.md"),
+    ),
 ];
 
 /// Total character budget for skills injected into one run. Skills are
@@ -102,7 +106,7 @@ pub fn role_defaults(role: &AgentRole) -> &'static [&'static str] {
         AgentRole::Designer => &["design-craft"],
         AgentRole::Dev => &["rust"],
         AgentRole::Qa => &["qa-verification", "security-review"],
-        AgentRole::DevOps => &["containers-devops"],
+        AgentRole::DevOps => &["containers-devops", "deployments"],
         AgentRole::Hr => &["prompt-stewardship"],
     }
 }

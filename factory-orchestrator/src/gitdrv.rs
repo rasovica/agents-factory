@@ -113,11 +113,20 @@ pub fn change_size(worktree: &Path) -> usize {
     n
 }
 
-/// Merge the ticket branch into the mirror repo's current branch.
+/// Merge the ticket branch into the project's integration branch
+/// (default "dev"); an empty target keeps the repo's current branch.
 /// Only called after QA/human gates pass.
+///
+/// The human's checkout is never switched: when the target branch is
+/// the one already checked out, the merge happens in place (nothing
+/// moves); otherwise it happens in a throwaway worktree on that branch,
+/// so the working tree, index and current branch stay exactly as the
+/// human left them. Nothing is force-pushed and history is only added
+/// to (a `--no-ff` merge commit).
+///
 /// Agents cannot commit (allowlisted commands only), so any uncommitted
 /// worktree changes are committed onto the ticket branch first.
-pub fn merge_branch(repo: &Path, ticket_id: &str) -> Result<String> {
+pub fn merge_branch(repo: &Path, ticket_id: &str, target: Option<&str>) -> Result<String> {
     let branch = branch_for_ticket(ticket_id);
     let wt = worktree_path(repo, ticket_id);
     if wt.is_dir() {
@@ -132,20 +141,59 @@ pub fn merge_branch(repo: &Path, ticket_id: &str) -> Result<String> {
         }
     }
     let current = run_git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-    let main_branch = if current.trim() == "HEAD" { "main".to_string() } else { current.trim().to_string() };
-    run_git(repo, &["checkout", &main_branch])?;
-    // Identity flags are required here too: a bare `git merge` in a
-    // mirror repo with no configured user fails with "empty ident
-    // name" and the ticket silently never lands on the main branch.
+    let current_branch = if current.trim() == "HEAD" { "main".to_string() } else { current.trim().to_string() };
+    let target = target
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(current_branch.clone());
+    // The integration branch may not exist yet (first finished ticket
+    // after a project switches to dev/main deploys): branch it off the
+    // commit the repo is on, so agent work never lands straight on main.
+    if target != current_branch
+        && run_git(repo, &["rev-parse", "--verify", &format!("refs/heads/{target}")]).is_err()
+    {
+        run_git(repo, &["branch", &target, &current_branch])?;
+    }
+    // Identity flags are required: a bare `git merge` in a mirror repo
+    // with no configured user fails with "empty ident name" and the
+    // ticket silently never lands on the branch.
+    let msg = format!("factory: merge {ticket_id} ({branch})");
+    if target == current_branch {
+        return run_git(
+            repo,
+            &[
+                "-c", "user.name=agent-factory",
+                "-c", "user.email=factory@local",
+                "merge", "--no-ff", "-m", &msg, &branch,
+            ],
+        );
+    }
+    // Different branch: merge it in its own worktree and leave the
+    // human's checkout untouched.
+    let merge_wt = repo
+        .join(".factory-worktrees")
+        .join(format!("merge-{ticket_id}"));
+    if merge_wt.is_dir() {
+        let _ = run_git(repo, &["worktree", "remove", "--force", &merge_wt.display().to_string()]);
+        let _ = std::fs::remove_dir_all(&merge_wt);
+    }
+    if let Some(parent) = merge_wt.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    run_git(repo, &["worktree", "add", &merge_wt.display().to_string(), &target])?;
     let out = run_git(
-        repo,
+        &merge_wt,
         &[
             "-c", "user.name=agent-factory",
             "-c", "user.email=factory@local",
-            "merge", "--no-ff", "-m", &format!("factory: merge {ticket_id} ({branch})"), &branch,
+            "merge", "--no-ff", "-m", &msg, &branch,
         ],
-    )?;
-    Ok(out)
+    );
+    let _ = run_git(repo, &["worktree", "remove", "--force", &merge_wt.display().to_string()]);
+    let _ = std::fs::remove_dir_all(&merge_wt);
+    let _ = run_git(repo, &["worktree", "prune"]);
+    out
 }
 
 /// Discard preserved work: remove worktree and branch (human action only).
@@ -198,10 +246,31 @@ mod tests {
         // Merge into main
         let _ = run_git(&wt, &["add", "-A"]).unwrap();
         let _ = run_git(&wt, &["commit", "-m", "work"]).unwrap();
-        merge_branch(&repo, "t-1").unwrap();
+        merge_branch(&repo, "t-1", None).unwrap();
         let merged = std::fs::read_to_string(repo.join("new.txt")).unwrap_or_default();
         assert!(merged.contains("hello"));
         discard_worktree(&repo, "t-1").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn integration_branch_merge_never_switches_the_checkout() {
+        let (dir, repo) = temp_repo();
+        // No `dev` branch yet: the first finished ticket creates it off
+        // the current branch, so agent work never lands on main.
+        let wt = ensure_worktree(&repo, "t-2").unwrap();
+        std::fs::write(wt.join("dev-work.txt"), "shipped on dev\n").unwrap();
+        let _ = run_git(&wt, &["add", "-A"]).unwrap();
+        let _ = run_git(&wt, &["commit", "-m", "dev work"]).unwrap();
+        merge_branch(&repo, "t-2", Some("dev")).unwrap();
+        // The human's checkout is still on main and does not have the
+        // ticket's file; dev does.
+        let branch = run_git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap();
+        assert_eq!(branch.trim(), "main", "checkout must not be switched");
+        assert!(!repo.join("dev-work.txt").exists(), "main working tree untouched");
+        let on_dev = run_git(&repo, &["ls-tree", "--name-only", "dev"]).unwrap();
+        assert!(on_dev.contains("dev-work.txt"), "dev got the merge: {on_dev}");
+        discard_worktree(&repo, "t-2").unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
