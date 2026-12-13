@@ -705,7 +705,9 @@ fn promote_blocking(state: &AppState, project: &Project, mut release: Release) -
 }
 
 /// How far the integration branch is ahead of production, for the
-/// deployments page ("3 commits on dev, not released yet").
+/// deployments page ("3 commits on dev, not released yet"). Scoped to
+/// the project's folder when it has one, so commits elsewhere in a
+/// monorepo don't inflate the count.
 pub fn commits_ahead(project: &Project) -> usize {
     let repo = PathBuf::from(&project.path);
     let cfg = &project.profile.deploy;
@@ -714,14 +716,22 @@ pub fn commits_ahead(project: &Project) -> usize {
     if integration.is_empty() || !branch_exists(&repo, integration) || !branch_exists(&repo, prod) {
         return 0;
     }
-    git(&repo, &["rev-list", "--count", &format!("{prod}..{integration}")])
+    let range = format!("{prod}..{integration}");
+    let subdir = project.profile.git_subdir.trim();
+    let mut args = vec!["rev-list", "--count", &range];
+    if !subdir.is_empty() {
+        args.push("--");
+        args.push(subdir);
+    }
+    git(&repo, &args)
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0)
 }
 
 /// Recent commits on the integration branch that production doesn't
-/// have yet (short sha + subject), for the Dev column.
+/// have yet (short sha + subject), for the Local column. Scoped to
+/// the project's folder when it has one.
 pub fn pending_commits(project: &Project, limit: usize) -> Vec<(String, String)> {
     let repo = PathBuf::from(&project.path);
     let cfg = &project.profile.deploy;
@@ -733,10 +743,15 @@ pub fn pending_commits(project: &Project, limit: usize) -> Vec<(String, String)>
     if !branch_exists(&repo, prod) {
         return Vec::new();
     }
-    git(
-        &repo,
-        &["log", "--oneline", "-n", &limit.to_string(), &format!("{prod}..{integration}")],
-    )
+    let range = format!("{prod}..{integration}");
+    let subdir = project.profile.git_subdir.trim();
+    let limit_arg = limit.to_string();
+    let mut args = vec!["log", "--oneline", "-n", &limit_arg, &range];
+    if !subdir.is_empty() {
+        args.push("--");
+        args.push(subdir);
+    }
+    git(&repo, &args)
     .ok()
     .map(|out| {
         out.lines()
