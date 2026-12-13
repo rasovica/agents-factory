@@ -3668,8 +3668,13 @@ async fn pm_converse_llm(
         .as_ref()
         .map(|p| crate::deploy::unreleased_tickets(state, p))
         .unwrap_or_default();
+    // Draft summary first, ticket memory last: models overweight the
+    // end of the prompt, and the PM must answer project-state
+    // questions from the ticket lists — not parrot the draft summary
+    // back at the human.
     let system = format!(
         "{}\n\n{}",
+        pm::draft_state_summary(ticket),
         pm::converse_system_prompt(
             &project_name,
             &factory_domain::project_ref_prefix(&project_name),
@@ -3678,7 +3683,6 @@ async fn pm_converse_llm(
             &deploy,
             &unreleased,
         ),
-        pm::draft_state_summary(ticket)
     );
     let mut messages = vec![serde_json::json!({"role": "system", "content": system})];
     for turn in history.iter().rev().take(20).rev() {
@@ -4082,13 +4086,20 @@ async fn ui_pm_chat_message(
     pm::refresh_checklist(&mut ticket);
     history.push(state::ChatTurn::Pm(bubble.clone()));
     append_pm_turn(&state, &project_id, "PM", PmLogKind::Message, bubble, None, bubble_qid.as_deref(), None);
+    // A non-work opening (greeting, project question, "check again")
+    // must not leave a junk grill behind: honour the PM's discard
+    // here too, like the continue path — the exchange stays in the
+    // permanent log, but no draft is kept.
+    let keep_draft = !reply.as_ref().is_some_and(|r| r.discard);
     let id = ticket.id.clone();
-    state
-        .pm_drafts
-        .lock()
-        .await
-        .insert(id.clone(), state::PmDraft { ticket, history, forced_chat: false });
-    let data = pm_chat_data(&state, &headers, Some(&id), None).await;
+    if keep_draft {
+        state
+            .pm_drafts
+            .lock()
+            .await
+            .insert(id.clone(), state::PmDraft { ticket, history, forced_chat: false });
+    }
+    let data = pm_chat_data(&state, &headers, if keep_draft { Some(&id) } else { None }, None).await;
     Ok(Html(templates::pm_chat_main(&data)))
 }
 

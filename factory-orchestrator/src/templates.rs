@@ -771,14 +771,32 @@ pub fn pm_chat_main(data: &PmChatData) -> String {
     )
 }
 
-/// Left rail (ChatGPT-style): the current project's created tickets,
-/// newest first, each linking to its ticket page; plus any in-flight
-/// grill drafts to resume. Project-scoped via the topbar selection.
+/// Left rail (ChatGPT-style): the current project's in-flight grill
+/// drafts first (they need resuming), then its created tickets,
+/// newest first, each linking to its ticket page. Project-scoped via
+/// the topbar selection. The first heading carries the aside's label
+/// id, so it stays h2 whichever section leads.
 fn pm_sidebar(data: &PmChatData) -> String {
-    let mut s = format!(
-        r##"<h2 id="pm-side-h">Tickets <span class="chip">{}</span></h2>"##,
-        data.tickets.len()
-    );
+    let mut s = String::new();
+    let has_grills = !data.drafts.is_empty();
+    if has_grills {
+        s.push_str(r##"<h2 id="pm-side-h">Grills in progress</h2><ul>"##);
+        for (id, title) in &data.drafts {
+            s.push_str(&format!(r##"<li><a href="/pm?draft={id}">{}</a></li>"##, esc(title)));
+        }
+        s.push_str("</ul>");
+    }
+    if has_grills {
+        s.push_str(&format!(
+            r##"<h3>Tickets <span class="chip">{}</span></h3>"##,
+            data.tickets.len()
+        ));
+    } else {
+        s.push_str(&format!(
+            r##"<h2 id="pm-side-h">Tickets <span class="chip">{}</span></h2>"##,
+            data.tickets.len()
+        ));
+    }
     if data.tickets.is_empty() {
         s.push_str(r##"<p class="meta">No tickets in this project yet — tickets you create with the PM appear here.</p>"##);
     } else {
@@ -799,13 +817,6 @@ fn pm_sidebar(data: &PmChatData) -> String {
                 chip = stage_chip(&t.stage),
                 date = t.created_at.format("%Y-%m-%d %H:%M"),
             ));
-        }
-        s.push_str("</ul>");
-    }
-    if !data.drafts.is_empty() {
-        s.push_str(r##"<h3>Grills in progress</h3><ul>"##);
-        for (id, title) in &data.drafts {
-            s.push_str(&format!(r##"<li><a href="/pm?draft={id}">{}</a></li>"##, esc(title)));
         }
         s.push_str("</ul>");
     }
@@ -2518,6 +2529,9 @@ mod tests {
         assert!(pm_side.contains(&format!("href=\"/tickets/{}\"", ft.id)), "sidebar must link created tickets");
         assert!(pm_side.contains("Grills in progress"), "sidebar must list in-flight grills");
         assert!(pm_side.contains("/pm?draft=draft-9"), "sidebar grill must resume the draft");
+        let grills_at = pm_side.find("Grills in progress").unwrap();
+        let tickets_at = pm_side.find(&format!("href=\"/tickets/{}\"", ft.id)).unwrap();
+        assert!(grills_at < tickets_at, "grills must sit above created tickets in the sidebar");
 
         // Board CSS: exactly seven columns in a row — never auto-fit wrapping
         // (Done used to wrap underneath on narrower viewports).
