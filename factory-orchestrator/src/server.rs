@@ -3642,12 +3642,15 @@ async fn pm_converse_llm(
         .as_ref()
         .map(|p| p.name.clone())
         .unwrap_or_else(|| ticket.project_id.clone());
+    // The PM's project memory: every ticket, finished included. The
+    // prompt builder caps the detailed lists (oldest finished drop
+    // out first) while the totals always count everything.
     let context: Vec<Ticket> = state
         .store
         .list_tickets()
         .unwrap_or_default()
         .into_iter()
-        .filter(|t| t.project_id == ticket.project_id && t.stage != Stage::Done)
+        .filter(|t| t.project_id == ticket.project_id)
         .collect();
     let team: Vec<(String, AgentRole)> = state
         .store
@@ -3667,7 +3670,14 @@ async fn pm_converse_llm(
         .unwrap_or_default();
     let system = format!(
         "{}\n\n{}",
-        pm::converse_system_prompt(&project_name, &context, &team, &deploy, &unreleased),
+        pm::converse_system_prompt(
+            &project_name,
+            &factory_domain::project_ref_prefix(&project_name),
+            &context,
+            &team,
+            &deploy,
+            &unreleased,
+        ),
         pm::draft_state_summary(ticket)
     );
     let mut messages = vec![serde_json::json!({"role": "system", "content": system})];

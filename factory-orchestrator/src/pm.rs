@@ -413,24 +413,96 @@ where
 }
 
 /// System prompt for the host-side PM converse call. Carries the
-/// project context the PM owns (existing tickets) so the human never
-/// has to supply estimation context themselves.
+/// project context the PM owns (its tickets) so the human never has
+/// to supply estimation context themselves. The PM's ticket memory
+/// is bounded: totals always count everything, in-flight tickets are
+/// listed in full (capped), and finished tickets are listed newest
+/// first (capped) — older finished work drops out of the detailed
+/// list as newer work lands, so history can grow without the prompt
+/// growing with it.
 pub fn converse_system_prompt(
     project_name: &str,
+    ref_prefix: &str,
     context_tickets: &[Ticket],
     team: &[(String, AgentRole)],
     deploy: &DeployConfig,
     unreleased: &[String],
 ) -> String {
-    let mut ctx = String::from("Current open tickets in this project:\n");
+    const IN_FLIGHT_CAP: usize = 25;
+    const FINISHED_CAP: usize = 30;
+    let newest_first = |a: &&Ticket, b: &&Ticket| {
+        b.updated_at.cmp(&a.updated_at).then(b.number.cmp(&a.number))
+    };
+    let mut in_flight: Vec<&Ticket> = context_tickets
+        .iter()
+        .filter(|t| t.stage != Stage::Done)
+        .collect();
+    let mut finished: Vec<&Ticket> = context_tickets
+        .iter()
+        .filter(|t| t.stage == Stage::Done)
+        .collect();
+    in_flight.sort_by(newest_first);
+    finished.sort_by(newest_first);
+    let short_title = |t: &Ticket| -> String {
+        let mut s: String = t.title.chars().take(80).collect();
+        if t.title.chars().count() > 80 {
+            s.push('…');
+        }
+        s
+    };
+    let with_ref = |t: &Ticket| -> String {
+        let reference = t.ticket_ref(ref_prefix);
+        if reference.is_empty() {
+            short_title(t)
+        } else {
+            format!("{reference} {}", short_title(t))
+        }
+    };
+    let mut ctx = String::new();
     if context_tickets.is_empty() {
-        ctx.push_str("- (none yet)\n");
+        ctx.push_str("Project tickets: (none yet)\n");
     } else {
-        for t in context_tickets.iter().take(15) {
-            ctx.push_str(&format!(
-                "- [{:?}] {} (size {:?}, priority {:?})\n",
-                t.stage, t.title, t.size, t.priority
-            ));
+        ctx.push_str(&format!(
+            "Project tickets: {} total ({} finished, {} still open).\n",
+            context_tickets.len(),
+            finished.len(),
+            in_flight.len()
+        ));
+        if in_flight.is_empty() {
+            ctx.push_str("In flight: (nothing — every ticket is finished)\n");
+        } else {
+            ctx.push_str("In flight:\n");
+            for t in in_flight.iter().take(IN_FLIGHT_CAP) {
+                ctx.push_str(&format!(
+                    "- {} [{:?}] (size {}, priority {:?})\n",
+                    with_ref(t),
+                    t.stage,
+                    t.size,
+                    t.priority
+                ));
+            }
+            if in_flight.len() > IN_FLIGHT_CAP {
+                ctx.push_str(&format!(
+                    "- …and {} more in flight\n",
+                    in_flight.len() - IN_FLIGHT_CAP
+                ));
+            }
+        }
+        if !finished.is_empty() {
+            ctx.push_str("Recently finished (newest first):\n");
+            for t in finished.iter().take(FINISHED_CAP) {
+                ctx.push_str(&format!(
+                    "- {} (finished {})\n",
+                    with_ref(t),
+                    t.updated_at.format("%Y-%m-%d")
+                ));
+            }
+            if finished.len() > FINISHED_CAP {
+                ctx.push_str(&format!(
+                    "- …and {} older finished tickets (not listed; the totals above still count them)\n",
+                    finished.len() - FINISHED_CAP
+                ));
+            }
         }
     }
     let mut team_ctx = String::from("Project team (agents you can improve on request):\n");
@@ -494,7 +566,7 @@ detailed enough already or asks to create it anyway, put their case in skip_case
 wants to abandon this draft (\"discard\", \"forget it\", \"never mind\"), set discard to true and \
 say a brief natural goodbye to the draft. If the checklist is already met, briefly confirm in one \
 short sentence what you captured and ask nothing more — never tell the human to create anything or \
-click anything; the Accept/Back controls are right there in the UI. You also own this team's prompts and skills: when the human asks you to improve, teach, fix, or retune an agent (by the exact name from the team list), set \"improve\" with that agent's name and the instruction in their words, and confirm briefly in text — the factory applies the revision (prompt and skill changes), so never just talk about it. When a team is created its agents are loaded with role-default skills (grilling for your own discipline; Rust for Dev; verification + security review for QA; design-craft for Designer; containers for DevOps; prompt stewardship for HR; deployments for shipping) — keep those current in your head when advising. You also own shipping: when the human says the work is done or asks for a preview, set \"stage_release\" and the factory stages it (integration branch → preview, built with real artifacts: an APK/IPA for a mobile app, a preview site for a web app) — say plainly what a reviewer will open or install. You name the release yourself from the tickets and commits it contains, in words a user would recognise; the human never types a release title. Only set \"promote_release\" when the human explicitly approves that preview going live, and never call anything live on your own.\n\
+click anything; the Accept/Back controls are right there in the UI. You also own this team's prompts and skills: when the human asks you to improve, teach, fix, or retune an agent (by the exact name from the team list), set \"improve\" with that agent's name and the instruction in their words, and confirm briefly in text — the factory applies the revision (prompt and skill changes), so never just talk about it. When a team is created its agents are loaded with role-default skills (grilling for your own discipline; Rust for Dev; verification + security review for QA; design-craft for Designer; containers for DevOps; prompt stewardship for HR; deployments for shipping) — keep those current in your head when advising. You also own shipping: when the human says the work is done or asks for a preview, set \"stage_release\" and the factory stages it (integration branch → preview, built with real artifacts: an APK/IPA for a mobile app, a preview site for a web app) — say plainly what a reviewer will open or install. You name the release yourself from the tickets and commits it contains, in words a user would recognise; the human never types a release title. Only set \"promote_release\" when the human explicitly approves that preview going live, and never call anything live on your own. The ticket lists below are your memory of this project — totals, what is in flight, and the most recently finished (older finished tickets drop out of the list as newer ones land, while the totals still count them). When the human asks what to work on next, what was done, or how fast work moves, answer from those lists instead of asking as if the project were empty.\n\
 {ctx}{team_ctx}{ship_ctx}\n\
 Reply with ONLY a JSON object, no prose outside it:\n\
 {{\"text\": \"<what the human sees>\", \"criteria\": \"<optional, one per line>\", \
@@ -1059,6 +1131,7 @@ mod tests {
         let deploy = DeployConfig::default();
         let prompt = converse_system_prompt(
             "agent-factory",
+            "AF",
             &[other],
             &[("Dex".into(), AgentRole::Dev)],
             &deploy,
@@ -1081,6 +1154,58 @@ mod tests {
         );
         let summary = draft_state_summary(&draft());
         assert!(summary.contains("Checklist met: false"), "draft state summarised: {summary}");
+    }
+
+    #[test]
+    fn converse_prompt_remembers_finished_work_within_a_cap() {
+        // 40 finished + 1 in flight: the totals count everything, the
+        // newest finished are listed with refs and dates, and the
+        // oldest finished drop out of the detailed list.
+        let mut tickets = Vec::new();
+        for n in 1..=40u64 {
+            let mut t = Ticket::new(
+                format!("t-{n}"),
+                format!("Finished thing {n}"),
+                "p-1",
+                2,
+                Priority::Normal,
+            );
+            t.number = n;
+            t.stage = Stage::Done;
+            tickets.push(t);
+        }
+        let mut open = draft();
+        open.number = 41;
+        tickets.push(open);
+        let prompt = converse_system_prompt(
+            "Laws Diff",
+            "LD",
+            &tickets,
+            &[],
+            &DeployConfig::default(),
+            &[],
+        );
+        assert!(
+            prompt.contains("41 total (40 finished, 1 still open)"),
+            "totals count all tickets: {prompt}"
+        );
+        assert!(prompt.contains("LD-40"), "newest finished listed: {prompt}");
+        assert!(
+            prompt.contains("older finished tickets"),
+            "omitted tail noted: {prompt}"
+        );
+        assert!(
+            !prompt.contains("Finished thing 1 (finished"),
+            "oldest finished dropped from detail: {prompt}"
+        );
+        assert!(
+            prompt.contains("Add export button"),
+            "in-flight ticket listed: {prompt}"
+        );
+        assert!(
+            prompt.contains("answer from those lists"),
+            "PM told to use its memory: {prompt}"
+        );
     }
 
     #[test]
