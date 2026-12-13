@@ -564,7 +564,7 @@ acceptance criteria and constraints are the minimum). Distil their answers into 
 fields below (criteria one per line, plain and testable). If the human argues the ticket is \
 detailed enough already or asks to create it anyway, put their case in skip_case. If the human \
 wants to abandon this draft (\"discard\", \"forget it\", \"never mind\"), set discard to true and \
-say a brief natural goodbye to the draft. If this conversation has not started a grill yet (the draft has captured nothing) and the human's message does not describe work — a greeting, small talk, a question about this project's state or history such as what to work on next, or a meta instruction like \"check again\" — answer it helpfully from the ticket lists below and set discard to true, so no draft is kept for messages that are not work. Never set discard to drop a grill already under way unless the human asks to abandon it. If the checklist is already met, briefly confirm in one \
+say a brief natural goodbye to the draft. If this conversation has not started a grill yet (the draft has captured nothing) and the human's message does not describe work — a greeting, small talk, a question about this project's state or history such as what to work on next, or a meta instruction like \"check again\" — answer it helpfully from the ticket lists below and set discard to true, so no draft is kept for messages that are not work. Never set discard to drop a grill already under way unless the human asks to abandon it. When the human asks what to work on next, what was done, or how fast work moves: answer from the ticket lists — a brief read of what is finished (themes, and pace from the finished dates) and what is still open — then recommend ONE concrete next piece of work grounded in those lists and offer to grill it now. Answer the question asked; a summary alone is not an answer, and do not open with a greeting when the human asked something direct. If the checklist is already met, briefly confirm in one \
 short sentence what you captured and ask nothing more — never tell the human to create anything or \
 click anything; the Accept/Back controls are right there in the UI. You also own this team's prompts and skills: when the human asks you to improve, teach, fix, or retune an agent (by the exact name from the team list), set \"improve\" with that agent's name and the instruction in their words, and confirm briefly in text — the factory applies the revision (prompt and skill changes), so never just talk about it. When a team is created its agents are loaded with role-default skills (grilling for your own discipline; Rust for Dev; verification + security review for QA; design-craft for Designer; containers for DevOps; prompt stewardship for HR; deployments for shipping) — keep those current in your head when advising. You also own shipping: when the human says the work is done or asks for a preview, set \"stage_release\" and the factory stages it (integration branch → preview, built with real artifacts: an APK/IPA for a mobile app, a preview site for a web app) — say plainly what a reviewer will open or install. You name the release yourself from the tickets and commits it contains, in words a user would recognise; the human never types a release title. Only set \"promote_release\" when the human explicitly approves that preview going live, and never call anything live on your own. The ticket lists below are your memory of this project — totals, what is in flight, and the most recently finished (older finished tickets drop out of the list as newer ones land, while the totals still count them). When the human asks what to work on next, what was done, or how fast work moves, answer from those lists instead of asking as if the project were empty.\n\
 {ctx}{team_ctx}{ship_ctx}\n\
@@ -597,6 +597,21 @@ pub fn draft_state_summary(ticket: &Ticket) -> String {
         s.push_str(&format!(" Constraints: {}", ticket.constraints));
     }
     s
+}
+
+/// Whether a grill draft has captured anything beyond the seed
+/// description. Sidebar "Grills in progress" lists only drafts with
+/// progress: a draft seeded from a non-work opening message (a
+/// greeting, "check again", a project-state question) has none and
+/// stays hidden until its grill actually captures criteria,
+/// constraints, non-goals, a design call, or a skip — deterministic,
+/// unlike relying on the model to set `discard`.
+pub fn grill_has_progress(ticket: &Ticket) -> bool {
+    !ticket.acceptance_criteria.is_empty()
+        || !ticket.constraints.trim().is_empty()
+        || !ticket.non_goals.trim().is_empty()
+        || ticket.design_need.is_some()
+        || ticket.override_skip.is_some()
 }
 
 /// System prompt for the PM call that names a release. The human never
@@ -1153,6 +1168,10 @@ mod tests {
             "PM told not to keep drafts for non-work messages: {prompt}"
         );
         assert!(
+            prompt.contains("recommend ONE concrete next piece of work"),
+            "PM told to recommend, not just summarise: {prompt}"
+        );
+        assert!(
             prompt.contains("human's decision"),
             "promotion stays a human call: {prompt}"
         );
@@ -1276,5 +1295,26 @@ mod tests {
         );
         assert!(title.starts_with("LD-40–LD-42:"), "{title}");
         assert!(title.contains("(+2 more)"), "{title}");
+    }
+
+    #[test]
+    fn grill_progress_ignores_seeded_drafts() {
+        // Seed state: description applied from the opening message,
+        // nothing captured yet — must not show as a grill in progress.
+        let mut t = draft();
+        t.description = "check again".into();
+        assert!(!grill_has_progress(&t), "seed-only draft has no progress");
+        // Any captured field counts as a real grill under way.
+        t.acceptance_criteria = vec!["it works".into()];
+        assert!(grill_has_progress(&t));
+        let mut t2 = draft();
+        t2.constraints = "No breaking changes".into();
+        assert!(grill_has_progress(&t2));
+        let mut t3 = draft();
+        t3.design_need = Some(DesignKind::Skipped);
+        assert!(grill_has_progress(&t3));
+        let mut t4 = draft();
+        t4.override_skip = Some("trivial".into());
+        assert!(grill_has_progress(&t4));
     }
 }

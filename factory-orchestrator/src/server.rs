@@ -3339,8 +3339,12 @@ async fn pm_chat_data_for_project(
     let projects = state.store.list_projects().unwrap_or_default();
     let (drafts, mine) = {
         let map = state.pm_drafts.lock().await;
+        // Sidebar lists only grills with captured progress; a draft
+        // seeded from a non-work opening has none and stays hidden
+        // until its grill captures something (see grill_has_progress).
         let mut list: Vec<(String, String)> = map
             .iter()
+            .filter(|(_, d)| pm::grill_has_progress(&d.ticket))
             .map(|(id, d)| (id.clone(), d.ticket.title.clone()))
             .collect();
         list.sort_by(|a, b| a.1.cmp(&b.1));
