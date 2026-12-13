@@ -17,7 +17,7 @@ use std::collections::HashMap;
 
 use factory_domain::{
     Agent, AgentExperience, ChatMessage, DesignKind, EstimationType, PmLogKind, PmLogMessage,
-    Priority, Project, PromptVersion, RunEvent, Stage, Ticket, EXPERIENCE_CHAR_BUDGET,
+    Priority, Project, PromptVersion, ReleaseStage, RunEvent, Stage, Ticket, EXPERIENCE_CHAR_BUDGET,
 };
 use factory_router::AccountView;
 
@@ -107,7 +107,7 @@ legend{font-weight:600;padding:0 .35rem}
 .deploy-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(16rem,1fr));gap:.25rem 1rem;margin:.5rem 0}
 .deploy-grid input{max-width:none}
 .ticket-desc{white-space:pre-wrap;overflow-wrap:anywhere}
-.board{display:grid;grid-template-columns:repeat(5,minmax(13rem,1fr));gap:.85rem;align-items:stretch;overflow-x:auto;flex:1;min-height:0;padding-bottom:.25rem}
+.board{display:grid;grid-template-columns:repeat(7,minmax(12rem,1fr));gap:.85rem;align-items:stretch;overflow-x:auto;flex:1;min-height:0;padding-bottom:.25rem}
 .setup{border:1px solid var(--line-strong);border-left:3px solid var(--accent);background:var(--panel);border-radius:8px;padding:.85rem 1.1rem;margin:0}
 .setup ol{margin:.35rem 0}
 .setup li{margin:.3rem 0}
@@ -446,7 +446,42 @@ fn board_column_name(col: &str) -> (&'static str, &'static str) {
         "ready" => ("Ready", "ready"),
         "working" => ("Agents working", "working"),
         "blocked" => ("Blocked", "blocked"),
+        "stage" => ("Staging", "stage"),
+        "production" => ("Production", "production"),
         _ => ("Done", "done"),
+    }
+}
+
+/// Where finished tickets sit after Done: which release holds them, by
+/// ticket ref. The board's last two columns read this, so "Done" means
+/// "finished, not in a release yet", "Staging" means "in a preview a
+/// human can look at", and "Production" means "live".
+#[derive(Clone, Debug, Default)]
+pub struct BoardReleases {
+    /// ref (`LD-42`) → the release stage it currently sits in.
+    pub by_ref: HashMap<String, ReleaseStage>,
+}
+
+impl BoardReleases {
+    /// Release position for one ticket ref, if it is in a release.
+    pub fn stage_of(&self, reference: &str) -> Option<ReleaseStage> {
+        if reference.is_empty() {
+            None
+        } else {
+            self.by_ref.get(reference).copied()
+        }
+    }
+
+    /// A ticket whose release failed is back on the board as finished
+    /// work: the release never shipped, so it is not "staging" or live.
+    fn column_for(&self, reference: &str) -> &'static str {
+        match self.stage_of(reference) {
+            Some(ReleaseStage::Building)
+            | Some(ReleaseStage::Preview)
+            | Some(ReleaseStage::Promoting) => "stage",
+            Some(ReleaseStage::Production) => "production",
+            _ => "done",
+        }
     }
 }
 
@@ -505,8 +540,12 @@ fn ticket_card(t: &Ticket, info: &CardInfo, ref_prefix: &str, estimation_type: E
 }
 
 /// Group tickets by board column (who acts next, spec §3).
-pub fn board_columns(tickets: &[Ticket]) -> Vec<(&'static str, &'static str, Vec<&Ticket>)> {
-    let keys = ["needs-you", "ready", "working", "blocked", "done"];
+pub fn board_columns<'a>(
+    tickets: &'a [Ticket],
+    ref_prefix: &str,
+    releases: &BoardReleases,
+) -> Vec<(&'static str, &'static str, Vec<&'a Ticket>)> {
+    let keys = ["needs-you", "ready", "working", "blocked", "done", "stage", "production"];
     keys.iter()
         .map(|k| {
             let (name, id) = board_column_name(k);
@@ -521,7 +560,12 @@ pub fn board_columns(tickets: &[Ticket]) -> Vec<(&'static str, &'static str, Vec
                     ("ready", Stage::Ready) => true,
                     ("working", Stage::Dev) | ("working", Stage::Qa) | ("working", Stage::FixLoop) => true,
                     ("blocked", Stage::Blocked) => true,
-                    ("done", Stage::Done) => true,
+                    // Finished work is split by what happened to it
+                    // after Done: waiting, in a preview, or live.
+                    ("done" | "stage" | "production", Stage::Done) => {
+                        let reference = t.ticket_ref(ref_prefix);
+                        releases.column_for(&reference) == *k
+                    }
                     _ => false,
                 })
                 .collect();
@@ -536,16 +580,24 @@ fn empty_column_hint(id: &str) -> &'static str {
         "ready" => "No tickets ready. Once you approve a grilled ticket (and its design, if any), it lands here and agents pick it up automatically.",
         "working" => "No agents working right now.",
         "blocked" => "Nothing blocked. Blocked tickets keep their worktree and branch here for you to resume, retry, or discard.",
-        _ => "Nothing done yet. Tickets that pass QA (and any exception gate) are merged and land here.",
+        "stage" => "Nothing awaiting a preview decision. Tickets in a release appear here while the preview builds and while it waits for your promotion.",
+        "production" => "Nothing live yet. Tickets whose release you promoted to production land here.",
+        _ => "Nothing finished yet. Tickets that pass QA (and any exception gate) are merged and land here.",
     }
 }
 
-pub fn board_partial(tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>, ref_prefix: &str, estimation_type: EstimationType) -> String {
+pub fn board_partial(
+    tickets: &[Ticket],
+    infos: &std::collections::HashMap<String, CardInfo>,
+    ref_prefix: &str,
+    estimation_type: EstimationType,
+    releases: &BoardReleases,
+) -> String {
     // outerHTML swap: the response re-renders the whole #board element.
     // (The default innerHTML swap nest a fresh #board inside the old one
     // on every refresh — a squeezed duplicate board box.)
     let mut html = String::from(r##"<div id="board" class="board" hx-get="/partials/board" hx-trigger="refresh, every 15s" hx-swap="outerHTML">"##);
-    for (name, id, items) in board_columns(tickets) {
+    for (name, id, items) in board_columns(tickets, ref_prefix, releases) {
         html.push_str(&format!(
             r##"<section class="column" aria-labelledby="col-{id}"><h2 id="col-{id}">{name} <span class="chip">{count}</span></h2>"##,
             count = items.len()
@@ -611,7 +663,13 @@ fn getting_started(setup: &BoardSetup) -> String {
     )
 }
 
-pub fn board_page(tickets: &[Ticket], infos: &std::collections::HashMap<String, CardInfo>, setup: &BoardSetup, shell: &ShellContext) -> String {
+pub fn board_page(
+    tickets: &[Ticket],
+    infos: &std::collections::HashMap<String, CardInfo>,
+    setup: &BoardSetup,
+    shell: &ShellContext,
+    releases: &BoardReleases,
+) -> String {
     let ref_prefix = shell
         .current_project_id
         .as_deref()
@@ -626,7 +684,7 @@ pub fn board_page(tickets: &[Ticket], infos: &std::collections::HashMap<String, 
     let body = format!(
         "<div class=\"board-wrap\"><div class=\"board-toolbar\"><h1 class=\"sr-only\">Board</h1></div>{setup}{board}</div>",
         setup = getting_started(setup),
-        board = board_partial(tickets, infos, &ref_prefix, estimation_type),
+        board = board_partial(tickets, infos, &ref_prefix, estimation_type, releases),
     );
     page("Board", "/", "/", &body, shell)
 }
@@ -2089,18 +2147,17 @@ pub fn deployments_main(v: &DeploymentsView) -> String {
         r##"<div id="deployments-main"{poll}>
 <h1>Deployments — {project}</h1>
 <ol class="release-strip" aria-label="Release stages">
-<li class="strip-step"><span class="chip">Dev</span><span class="meta">{integration} · {ahead} commit(s) unreleased</span></li>
+<li class="strip-step"><span class="chip">Local</span><span class="meta">{integration} · {ahead} commit(s) not released</span></li>
 <li class="strip-step"><span class="chip chip-run">Preview</span><span class="meta">{preview_branch} · {stage_hint}</span></li>
 <li class="strip-step"><span class="chip chip-done">Production</span><span class="meta">{prod_branch} · promotion is a human call</span></li>
 </ol>
-<section class="card"><h2>On dev, not released yet</h2>
+<section class="card"><h2>Local — not released yet</h2>
+<p class="meta">Finished work on <code>{integration}</code> in your clone. Nothing here is public: a release is what puts it in front of a reviewer on <code>{preview_branch}</code>.</p>
 {unreleased}
 <ul class="dev-commits">{dev_commits}</ul>
 <form class="release-form" hx-post="/ui/projects/{project_id}/releases" hx-target="#deployments-main" hx-swap="outerHTML">
-<label for="release-title">Release title (what a reviewer will read)</label>
-<input id="release-title" name="title" type="text" autocomplete="off" placeholder="e.g. Category filter and header polish">
 <button class="primary" id="btn-stage-release" type="submit">Stage preview release</button>
-<p class="meta">Stages a preview from <code>{integration}</code> on <code>{preview_branch}</code>, runs the preview command and keeps its artifacts (APK, IPA, build output). Nothing reaches <code>{prod_branch}</code> until you promote it.</p>
+<p class="meta">Stages a preview from <code>{integration}</code> on <code>{preview_branch}</code>, runs the preview command and keeps its artifacts (APK, IPA, build output). The PM names the release from the tickets it contains. Nothing reaches <code>{prod_branch}</code> until you promote it.</p>
 </form></section>
 <h2>Releases</h2>
 {cards}
@@ -2297,7 +2354,7 @@ mod tests {
             current_project_id: Some(project.id.clone()),
         };
         let pages = [
-            board_page(&[t.clone()], &infos, &setup, &shell),
+            board_page(&[t.clone()], &infos, &setup, &shell, &BoardReleases::default()),
             pm_chat_page(&PmChatData { projects: vec![project.clone()], ..Default::default() }, &shell),
             ticket_page(&TicketPageData {
                 ticket: t,
@@ -2333,7 +2390,7 @@ mod tests {
             assert!(html.contains("aria-live=\"polite\""), "missing live region");
             assert!(!html.contains("onclick"), "no inline click handlers");
         }
-        let board = board_page(&[], &infos, &setup, &shell);
+        let board = board_page(&[], &infos, &setup, &shell, &BoardReleases::default());
         // Intake lives on the PM chat tab (grill-before-create): the
         // board carries no new-ticket button — the PM chat is reached
         // from the topbar tab; no dialog rides on the board.
@@ -2462,14 +2519,14 @@ mod tests {
         assert!(pm_side.contains("Grills in progress"), "sidebar must list in-flight grills");
         assert!(pm_side.contains("/pm?draft=draft-9"), "sidebar grill must resume the draft");
 
-        // Board CSS: exactly five columns in a row — never auto-fit wrapping
+        // Board CSS: exactly seven columns in a row — never auto-fit wrapping
         // (Done used to wrap underneath on narrower viewports).
-        assert!(CSS.contains("repeat(5,minmax(13rem,1fr))"), "board must be a fixed 5-column row");
+        assert!(CSS.contains("repeat(7,minmax(12rem,1fr))"), "board must be a fixed 7-column row");
         assert!(!CSS.contains("auto-fit"), "board must not wrap columns");
 
         // Getting-started strip appears while setup is incomplete.
         let bare = BoardSetup::default();
-        let b2 = board_page(&[], &infos, &bare, &shell);
+        let b2 = board_page(&[], &infos, &bare, &shell, &BoardReleases::default());
         assert!(b2.contains("Getting started"), "setup strip missing when nothing is configured");
         assert!(b2.contains("Add a project"), "setup strip must name the first step");
         // Setup wizard: the blocking first-run gate (no provider, no board).
@@ -2492,6 +2549,52 @@ mod tests {
         let ag = agents_page(&[], &[], &std::collections::HashMap::new(), &[], &ShellContext::default());
         assert!(ag.contains("built into the orchestrator"), "agents page must explain the PM");
         assert!(ag.contains("No agents yet"), "empty roster needs guidance");
+    }
+
+    #[test]
+    fn board_columns_split_finished_work_by_release() {
+        let mut done = fixture_ticket();
+        done.stage = Stage::Done;
+        done.number = 42;
+        let tickets = vec![done];
+        let prefix = "LD";
+
+        // No release yet: finished work sits in Done.
+        let cols = board_columns(&tickets, prefix, &BoardReleases::default());
+        let names: Vec<&str> = cols.iter().map(|(n, _, _)| *n).collect();
+        assert_eq!(
+            names,
+            ["Needs you", "Ready", "Agents working", "Blocked", "Done", "Staging", "Production"]
+        );
+        let done_col = cols.iter().find(|(_, id, _)| *id == "done").unwrap();
+        assert_eq!(done_col.2.len(), 1);
+
+        // In a preview: moves to Staging.
+        let mut staging = BoardReleases::default();
+        staging.by_ref.insert("LD-42".into(), ReleaseStage::Preview);
+        let cols = board_columns(&tickets, prefix, &staging);
+        assert_eq!(cols.iter().find(|(_, id, _)| *id == "done").unwrap().2.len(), 0);
+        assert_eq!(cols.iter().find(|(_, id, _)| *id == "stage").unwrap().2.len(), 1);
+        assert_eq!(cols.iter().find(|(_, id, _)| *id == "production").unwrap().2.len(), 0);
+
+        // Building also counts as staging.
+        let mut building = BoardReleases::default();
+        building.by_ref.insert("LD-42".into(), ReleaseStage::Building);
+        let cols = board_columns(&tickets, prefix, &building);
+        assert_eq!(cols.iter().find(|(_, id, _)| *id == "stage").unwrap().2.len(), 1);
+
+        // Promoted: moves to Production.
+        let mut live = BoardReleases::default();
+        live.by_ref.insert("LD-42".into(), ReleaseStage::Production);
+        let cols = board_columns(&tickets, prefix, &live);
+        assert_eq!(cols.iter().find(|(_, id, _)| *id == "stage").unwrap().2.len(), 0);
+        assert_eq!(cols.iter().find(|(_, id, _)| *id == "production").unwrap().2.len(), 1);
+
+        // A failed release puts the ticket back in Done.
+        let mut failed = BoardReleases::default();
+        failed.by_ref.insert("LD-42".into(), ReleaseStage::Failed);
+        let cols = board_columns(&tickets, prefix, &failed);
+        assert_eq!(cols.iter().find(|(_, id, _)| *id == "done").unwrap().2.len(), 1);
     }
 }
 

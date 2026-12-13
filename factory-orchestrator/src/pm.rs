@@ -332,9 +332,12 @@ pub struct PmReply {
     /// the orchestrator drops the draft conversationally.
     #[serde(default)]
     pub discard: bool,
-    /// Stage a preview release with this title (human asked to ship /
-    /// "make a preview"). The orchestrator merges the integration
-    /// branch onto the preview branch, builds it and keeps artifacts.
+    /// Stage a preview release (human asked to ship / "make a preview").
+    /// The PM names the release from the tickets it contains; the
+    /// optional string is only the PM's own short title offer, and
+    /// empty/absent means "name it for me". The orchestrator merges
+    /// the integration branch onto the preview branch, builds it and
+    /// keeps artifacts.
     #[serde(default, deserialize_with = "de_opt_string")]
     pub stage_release: Option<String>,
     /// Promote the newest preview release to production. Only ever set
@@ -491,12 +494,12 @@ detailed enough already or asks to create it anyway, put their case in skip_case
 wants to abandon this draft (\"discard\", \"forget it\", \"never mind\"), set discard to true and \
 say a brief natural goodbye to the draft. If the checklist is already met, briefly confirm in one \
 short sentence what you captured and ask nothing more — never tell the human to create anything or \
-click anything; the Accept/Back controls are right there in the UI. You also own this team's prompts and skills: when the human asks you to improve, teach, fix, or retune an agent (by the exact name from the team list), set \"improve\" with that agent's name and the instruction in their words, and confirm briefly in text — the factory applies the revision (prompt and skill changes), so never just talk about it. When a team is created its agents are loaded with role-default skills (grilling for your own discipline; Rust for Dev; verification + security review for QA; design-craft for Designer; containers for DevOps; prompt stewardship for HR; deployments for shipping) — keep those current in your head when advising. You also own shipping: when the human says the work is done or asks for a preview, set \"stage_release\" to a short human title and the factory stages it (integration branch → preview, built with real artifacts: an APK/IPA for a mobile app, a preview site for a web app) — say plainly what a reviewer will open or install. Only set \"promote_release\" when the human explicitly approves that preview going live, and never call anything live on your own.\n\
+click anything; the Accept/Back controls are right there in the UI. You also own this team's prompts and skills: when the human asks you to improve, teach, fix, or retune an agent (by the exact name from the team list), set \"improve\" with that agent's name and the instruction in their words, and confirm briefly in text — the factory applies the revision (prompt and skill changes), so never just talk about it. When a team is created its agents are loaded with role-default skills (grilling for your own discipline; Rust for Dev; verification + security review for QA; design-craft for Designer; containers for DevOps; prompt stewardship for HR; deployments for shipping) — keep those current in your head when advising. You also own shipping: when the human says the work is done or asks for a preview, set \"stage_release\" and the factory stages it (integration branch → preview, built with real artifacts: an APK/IPA for a mobile app, a preview site for a web app) — say plainly what a reviewer will open or install. You name the release yourself from the tickets and commits it contains, in words a user would recognise; the human never types a release title. Only set \"promote_release\" when the human explicitly approves that preview going live, and never call anything live on your own.\n\
 {ctx}{team_ctx}{ship_ctx}\n\
 Reply with ONLY a JSON object, no prose outside it:\n\
 {{\"text\": \"<what the human sees>\", \"criteria\": \"<optional, one per line>\", \
 \"constraints\": \"<optional>\", \"non_goals\": \"<optional>\", \
-\"design_need\": \"<optional: full|lightweight|skipped>\", \"skip_case\": \"<optional>\", \"discard\": \"<optional: true if the human wants this draft dropped>\", \"stage_release\": \"<optional: release title when the human asks to ship/preview>\", \"promote_release\": \"<optional: true only when the human approved going live>\", \"improve\": {{\"agent\": \"<optional: exact agent name>\", \"instruction\": \"<optional: what to change>\"}}}}\n\
+\"design_need\": \"<optional: full|lightweight|skipped>\", \"skip_case\": \"<optional>\", \"discard\": \"<optional: true if the human wants this draft dropped>\", \"stage_release\": \"<optional: true when the human asks to ship/preview; you write the release title>\", \"promote_release\": \"<optional: true only when the human approved going live>\", \"improve\": {{\"agent\": \"<optional: exact agent name>\", \"instruction\": \"<optional: what to change>\"}}}}\n\
 Omit fields you are not setting this turn. Keep \"text\" short and natural."
     )
 }
@@ -522,6 +525,109 @@ pub fn draft_state_summary(ticket: &Ticket) -> String {
         s.push_str(&format!(" Constraints: {}", ticket.constraints));
     }
     s
+}
+
+/// System prompt for the PM call that names a release. The human never
+/// types a release title: the PM reads the tickets and commits the
+/// release contains and writes the line a reviewer sees.
+pub fn release_naming_prompt(
+    project_name: &str,
+    tickets: &[(String, String)],
+    commits: &[(String, String)],
+    preview_branch: &str,
+) -> String {
+    let mut listing = String::new();
+    if tickets.is_empty() {
+        listing.push_str("Finished tickets in this release: (none tracked)\n");
+    } else {
+        listing.push_str("Finished tickets in this release:\n");
+        for (reference, title) in tickets.iter().take(30) {
+            listing.push_str(&format!("- {reference}: {title}\n"));
+        }
+    }
+    if !commits.is_empty() {
+        listing.push_str("\nCommits the release brings:\n");
+        for (sha, subject) in commits.iter().take(30) {
+            listing.push_str(&format!("- {sha} {subject}\n"));
+        }
+    }
+    format!(
+        "You are the PM of the software factory project \"{project_name}\", writing the title for a \
+release that is about to be built on the `{preview_branch}` branch for review.\n\n\
+{listing}\n\
+Write the one line a reviewer reads before opening the preview: what actually changed, in the \
+words a user of the product would recognise. Rules: at most 60 characters, no ticket refs, no \
+commit hashes, no branch names, no dates, no \"Release\" prefix, no version numbers, no trailing \
+period, sentence case. If the tickets are unrelated, name the two or three biggest themes rather \
+than listing everything. Never invent work that is not in the list.\n\
+Reply with ONLY a JSON object: {{\"title\": \"<the line>\"}}"
+    )
+}
+
+/// Read a release title out of the model's reply: the JSON `title`
+/// field when present, else the first non-empty line. Trimmed, quotes
+/// and a leading "Release"/"R<n>:" stripped, capped at 80 chars.
+pub fn parse_release_title(content: &str) -> Option<String> {
+    let raw = if let Some(start) = content.find('{') {
+        let end = content.rfind('}')?;
+        if start < end {
+            let value: serde_json::Value = serde_json::from_str(&content[start..=end]).ok()?;
+            value
+                .get("title")
+                .and_then(|t| t.as_str())
+                .map(str::to_string)?
+        } else {
+            return None;
+        }
+    } else {
+        content.lines().map(str::trim).find(|l| !l.is_empty())?.to_string()
+    };
+    let mut title = raw.trim().trim_matches(['"', '\'', '`', ' ']).to_string();
+    for prefix in ["release title:", "title:", "release:"] {
+        if let Some(rest) = title.to_ascii_lowercase().strip_prefix(prefix) {
+            let keep = title.len() - rest.len();
+            title = title[keep..].trim().to_string();
+        }
+    }
+    // "R3: …" / "LD-R3 — …" prefixes are ours, not the title. Split on
+    // the colon (or em dash) — never on a bare hyphen, which titles use.
+    if let Some((head, tail)) = title.split_once([':', '—']) {
+        let head_trim = head.trim();
+        let looks_like_ref = !head_trim.is_empty()
+            && head_trim.len() <= 12
+            && head_trim
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '-' || c.is_ascii_uppercase());
+        if looks_like_ref && !tail.trim().is_empty() {
+            title = tail.trim().to_string();
+        }
+    }
+    title = title.trim_end_matches('.').trim().to_string();
+    if title.is_empty() || title.chars().count() > 80 {
+        if title.chars().count() > 80 {
+            let cut: String = title.chars().take(80).collect();
+            title = cut.trim_end().to_string();
+        } else {
+            return None;
+        }
+    }
+    Some(title)
+}
+
+/// Deterministic title when no model answers: the release's tickets,
+/// named by their refs and the first ticket's subject.
+pub fn fallback_release_title(number: u64, tickets: &[(String, String)]) -> String {
+    match (tickets.first(), tickets.last(), tickets.len()) {
+        (Some((first_ref, first_title)), Some((last_ref, _)), n) if n > 1 => {
+            format!(
+                "{first_ref}–{last_ref}: {} (+{} more)",
+                first_title,
+                n - 1
+            )
+        }
+        (Some((r, t)), _, _) => format!("{r}: {t}"),
+        _ => format!("Release {number}"),
+    }
 }
 
 /// Ticket title derived from the opening chat message: first line,
@@ -991,5 +1097,55 @@ mod tests {
         // Fuzzy shapes must not break the whole reply.
         let odd = parse_reply(r#"{"text": "ok", "stage_release": null}"#).unwrap();
         assert!(odd.stage_release.is_none());
+        // Boolean true also triggers staging (PM writes the title itself):
+        // it deserialises to an empty marker the server turns into a
+        // PM-named release.
+        let flag = parse_reply(r#"{"text": "ok", "stage_release": true}"#).unwrap();
+        assert!(flag.stage_release.is_some());
+    }
+
+    #[test]
+    fn release_title_parsing_is_fuzzy() {
+        assert_eq!(
+            parse_release_title(r#"{"title": "Category filter and header polish"}"#).as_deref(),
+            Some("Category filter and header polish")
+        );
+        assert_eq!(
+            parse_release_title("Category filter and header polish").as_deref(),
+            Some("Category filter and header polish")
+        );
+        assert_eq!(
+            parse_release_title("\"Dark mode toggle.\"").as_deref(),
+            Some("Dark mode toggle")
+        );
+        assert_eq!(
+            parse_release_title("Release title: Dark mode toggle").as_deref(),
+            Some("Dark mode toggle")
+        );
+        assert_eq!(
+            parse_release_title("LD-R3: Dark mode toggle").as_deref(),
+            Some("Dark mode toggle")
+        );
+        assert!(parse_release_title("").is_none());
+        assert!(parse_release_title("   \n  ").is_none());
+    }
+
+    #[test]
+    fn fallback_release_title_uses_refs() {
+        assert_eq!(fallback_release_title(1, &[]), "Release 1");
+        assert_eq!(
+            fallback_release_title(2, &[("LD-42".into(), "Add dark mode".into())]),
+            "LD-42: Add dark mode"
+        );
+        let title = fallback_release_title(
+            3,
+            &[
+                ("LD-40".into(), "First thing".into()),
+                ("LD-41".into(), "Second thing".into()),
+                ("LD-42".into(), "Third thing".into()),
+            ],
+        );
+        assert!(title.starts_with("LD-40–LD-42:"), "{title}");
+        assert!(title.contains("(+2 more)"), "{title}");
     }
 }

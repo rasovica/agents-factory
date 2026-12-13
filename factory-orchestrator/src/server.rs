@@ -2768,7 +2768,8 @@ async fn board_page_ep(
         has_project: !projects.is_empty(),
         has_team,
     };
-    Ok(Html(templates::board_page(&tickets, &infos, &setup, &shell)))
+    let releases = board_releases(&state, shell.current_project_id.as_deref());
+    Ok(Html(templates::board_page(&tickets, &infos, &setup, &shell, &releases)))
 }
 
 async fn board_partial_ep(
@@ -2794,7 +2795,32 @@ async fn board_partial_ep(
         .and_then(|pid| shell.projects.iter().find(|p| p.id == pid))
         .map(|p| p.profile.estimation_type.clone())
         .unwrap_or_default();
-    Ok(Html(templates::board_partial(&tickets, &infos, &ref_prefix, estimation_type)))
+    Ok(Html(templates::board_partial(
+        &tickets,
+        &infos,
+        &ref_prefix,
+        estimation_type,
+        &board_releases(&state, shell.current_project_id.as_deref()),
+    )))
+}
+
+/// Which release each finished ticket currently sits in, for the
+/// board's Staging and Production columns. Only the selected project's
+/// releases count, and a ticket's newest release decides its column.
+fn board_releases(state: &AppState, project_id: Option<&str>) -> templates::BoardReleases {
+    let mut by_ref = std::collections::HashMap::new();
+    for release in state.store.list_releases().unwrap_or_default() {
+        if let Some(pid) = project_id {
+            if release.project_id != pid {
+                continue;
+            }
+        }
+        let stage = release.stage;
+        for reference in release.tickets {
+            by_ref.entry(reference).or_insert(stage);
+        }
+    }
+    templates::BoardReleases { by_ref }
 }
 
 async fn ticket_page_ep(
@@ -3737,20 +3763,25 @@ async fn pm_converse_llm(
                 });
             }
             // Shipping: the PM stages a preview release when the human
-            // asks to ship. Promotion stays a human click on the
+            // asks to ship, and names it (the human never types a
+            // release title). Promotion stays a human click on the
             // Deployments tab, and the PM says so instead of faking it.
-            if let Some(title) = r
-                .stage_release
-                .take()
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty())
-            {
+            if r.stage_release.is_some() {
                 if let Some(p) = project.as_ref() {
+                    let title = match r
+                        .stage_release
+                        .take()
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                    {
+                        Some(explicit) => explicit,
+                        None => name_release(state, p).await,
+                    };
                     let note = match crate::deploy::start_preview(state, &p.id, &title) {
                         Ok(rel) => format!(
-                            "Preview {} is building from {} — watch it on the Deployments tab.",
+                            "Preview {} — “{}” — is building on the Deployments tab.",
                             rel.release_ref(&factory_domain::project_ref_prefix(&p.name)),
-                            deploy.integration_branch
+                            rel.title
                         ),
                         Err(e) => format!("I couldn't stage that release: {e}"),
                     };
@@ -4870,7 +4901,13 @@ async fn create_release_ep(
     let req = body
         .map(|Json(r)| r)
         .unwrap_or(CreateReleaseReq { title: String::new() });
-    let release = crate::deploy::start_preview(&state, &id, &req.title)
+    let title = if req.title.trim().is_empty() {
+        let project = load_project(&state, &id)?;
+        name_release(&state, &project).await
+    } else {
+        req.title
+    };
+    let release = crate::deploy::start_preview(&state, &id, &title)
         .map_err(|e| err(StatusCode::CONFLICT, e))?;
     Ok(Json(release))
 }
@@ -5122,6 +5159,73 @@ async fn ui_save_deploy(
     Ok(Html(projects_main_string(&state)?))
 }
 
+/// Ask the PM to name a release. The human never types a release title:
+/// the PM reads the finished tickets the release contains (and the
+/// commits it brings) and writes the line a reviewer sees. Falls back
+/// to the ticket refs when no model can answer.
+async fn name_release(state: &AppState, project: &Project) -> String {
+    let prefix = factory_domain::project_ref_prefix(&project.name);
+    let all = state.store.list_tickets().unwrap_or_default();
+    let listed: Vec<(String, String)> = crate::deploy::unreleased_tickets(state, project)
+        .into_iter()
+        .map(|reference| {
+            let title = all
+                .iter()
+                .find(|t| t.project_id == project.id && t.ticket_ref(&prefix) == reference)
+                .map(|t| t.title.clone())
+                .unwrap_or_default();
+            (reference, title)
+        })
+        .collect();
+    let commits = crate::deploy::pending_commits(project, 15);
+    let number = state
+        .store
+        .list_releases()
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.project_id == project.id)
+        .map(|r| r.number)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let fallback = || pm::fallback_release_title(number, &listed);
+    let system = pm::release_naming_prompt(
+        &project.name,
+        &listed,
+        &commits,
+        &project.profile.deploy.preview_branch,
+    );
+    let token = RunTokenInfo {
+        run_id: format!("pm-release-{}", project.id),
+        role: AgentRole::Pm,
+        ticket_id: String::new(),
+        capabilities: vec!["chat".into()],
+    };
+    let body = serde_json::json!({
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": "Name this release."},
+        ],
+        "max_tokens": 512,
+        "temperature": 0.3,
+    });
+    let before = state.router.ledger.all().len();
+    let Ok(resp) = state.router.chat_completions(&token, 5, body).await else {
+        eprintln!("[deploy] release naming unavailable; using ticket titles");
+        return fallback();
+    };
+    persist_new_usage(state, before);
+    let content = resp
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .unwrap_or_default();
+    pm::parse_release_title(content).unwrap_or_else(fallback)
+}
+
 #[derive(Deserialize)]
 struct CreateReleaseForm {
     title: Option<String>,
@@ -5145,7 +5249,12 @@ async fn ui_create_release(
     Form(form): Form<CreateReleaseForm>,
 ) -> Result<Html<String>, ApiError> {
     require_human(&state, &headers)?;
-    let title = form.title.unwrap_or_default();
+    let project = load_project(&state, &id)?;
+    // The PM names the release; the human only presses the button.
+    let title = match form.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+        Some(explicit) => explicit,
+        None => name_release(&state, &project).await,
+    };
     crate::deploy::start_preview(&state, &id, &title)
         .map_err(|e| err(StatusCode::CONFLICT, e))?;
     Ok(Html(templates::deployments_main(&deployments_view_for_project(
