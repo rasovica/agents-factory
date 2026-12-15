@@ -29,6 +29,327 @@ pub fn esc(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// Render the markdown subset LLMs actually emit in chat (paragraphs,
+/// bold/italic, inline code, fenced code, lists, blockquotes,
+/// headings, links) to safe HTML for bubbles. Every text segment is
+/// escaped before formatting is applied, so chat content can never
+/// inject markup; links only allow http(s), mailto, and relative
+/// targets. Plain text without markers renders as plain paragraphs.
+pub fn md(raw: &str) -> String {
+    md_blocks(raw, 0)
+}
+
+fn md_flush_para(out: &mut String, para: &mut Vec<String>) {
+    if !para.is_empty() {
+        out.push_str(&format!("<p>{}</p>", para.join("<br>")));
+        para.clear();
+    }
+}
+
+fn md_flush_list(out: &mut String, list: &mut Option<(bool, Vec<String>)>) {
+    if let Some((ordered, items)) = list.take() {
+        let tag = if ordered { "ol" } else { "ul" };
+        out.push_str(&format!("<{tag}>"));
+        for item in &items {
+            out.push_str(item);
+        }
+        out.push_str(&format!("</{tag}>"));
+    }
+}
+
+fn md_flush_quote(out: &mut String, quote: &mut Vec<String>, depth: usize) {
+    if !quote.is_empty() {
+        let inner = md_blocks(&quote.join("\n"), depth + 1);
+        out.push_str(&format!("<blockquote>{inner}</blockquote>"));
+        quote.clear();
+    }
+}
+
+fn md_blocks(raw: &str, depth: usize) -> String {
+    let mut out = String::new();
+    let mut para: Vec<String> = Vec::new();
+    let mut list: Option<(bool, Vec<String>)> = None;
+    let mut quote: Vec<String> = Vec::new();
+    let mut fence: Option<Vec<String>> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if fence.is_some() {
+            if trimmed.starts_with("```") {
+                let code = fence.take().unwrap();
+                out.push_str(&format!("<pre><code>{}</code></pre>", esc(&code.join("\n"))));
+            } else {
+                fence.as_mut().unwrap().push(line.to_string());
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            md_flush_para(&mut out, &mut para);
+            md_flush_list(&mut out, &mut list);
+            md_flush_quote(&mut out, &mut quote, depth);
+            fence = Some(Vec::new());
+            continue;
+        }
+        if trimmed.is_empty() {
+            md_flush_para(&mut out, &mut para);
+            md_flush_list(&mut out, &mut list);
+            md_flush_quote(&mut out, &mut quote, depth);
+            continue;
+        }
+        if let Some((level, text)) = md_heading(line) {
+            md_flush_para(&mut out, &mut para);
+            md_flush_list(&mut out, &mut list);
+            md_flush_quote(&mut out, &mut quote, depth);
+            let tag = match level {
+                1 | 2 => "h3",
+                3 => "h4",
+                4 | 5 => "h5",
+                _ => "h6",
+            };
+            out.push_str(&format!("<{tag}>{}</{tag}>", md_inline(&esc(text))));
+            continue;
+        }
+        if md_is_hr(trimmed) {
+            md_flush_para(&mut out, &mut para);
+            md_flush_list(&mut out, &mut list);
+            md_flush_quote(&mut out, &mut quote, depth);
+            out.push_str("<hr>");
+            continue;
+        }
+        if depth < 5 {
+            if let Some(rest) = line.trim_start().strip_prefix('>') {
+                md_flush_para(&mut out, &mut para);
+                md_flush_list(&mut out, &mut list);
+                quote.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+                continue;
+            }
+        }
+        if let Some(item) = md_ul_item(line) {
+            md_flush_para(&mut out, &mut para);
+            md_flush_quote(&mut out, &mut quote, depth);
+            if matches!(&list, Some((true, _))) {
+                md_flush_list(&mut out, &mut list);
+            }
+            let html = format!("<li>{}</li>", md_inline(&esc(item)));
+            match &mut list {
+                Some((false, items)) => items.push(html),
+                _ => list = Some((false, vec![html])),
+            }
+            continue;
+        }
+        if let Some(item) = md_ol_item(line) {
+            md_flush_para(&mut out, &mut para);
+            md_flush_quote(&mut out, &mut quote, depth);
+            if matches!(&list, Some((false, _))) {
+                md_flush_list(&mut out, &mut list);
+            }
+            let html = format!("<li>{}</li>", md_inline(&esc(item)));
+            match &mut list {
+                Some((true, items)) => items.push(html),
+                _ => list = Some((true, vec![html])),
+            }
+            continue;
+        }
+        md_flush_list(&mut out, &mut list);
+        md_flush_quote(&mut out, &mut quote, depth);
+        para.push(md_inline(&esc(trimmed)));
+    }
+    if let Some(code) = fence {
+        out.push_str(&format!("<pre><code>{}</code></pre>", esc(&code.join("\n"))));
+    }
+    md_flush_para(&mut out, &mut para);
+    md_flush_list(&mut out, &mut list);
+    md_flush_quote(&mut out, &mut quote, depth);
+    out
+}
+
+fn md_heading(line: &str) -> Option<(usize, &str)> {
+    let t = line.trim_start();
+    let level = t.chars().take_while(|&c| c == '#').count();
+    if (1..=6).contains(&level) && t[level..].starts_with(' ') {
+        Some((level, t[level..].trim()))
+    } else {
+        None
+    }
+}
+
+fn md_is_hr(trimmed: &str) -> bool {
+    let v: Vec<char> = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    v.len() >= 3 && matches!(v[0], '-' | '*' | '_') && v.iter().all(|&c| c == v[0])
+}
+
+fn md_ul_item(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    for marker in ["- ", "* ", "+ "] {
+        if let Some(rest) = t.strip_prefix(marker) {
+            return Some(rest.trim());
+        }
+    }
+    None
+}
+
+fn md_ol_item(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    let digits: usize = t.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 || digits > 9 {
+        return None;
+    }
+    let rest = &t[digits..];
+    if (rest.starts_with(". ") || rest.starts_with(") ")) && rest.len() > 2 {
+        Some(rest[2..].trim())
+    } else {
+        None
+    }
+}
+
+/// Inline formatting on already-escaped text: code spans and links
+/// are placeholdered first so emphasis markers inside them are
+/// never reinterpreted.
+fn md_inline(escaped: &str) -> String {
+    let chars: Vec<char> = escaped.chars().collect();
+    let mut codes: Vec<String> = Vec::new();
+    let mut links: Vec<String> = Vec::new();
+    let mut s = String::with_capacity(escaped.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '`' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j] != '`' && chars[j] != '\n' {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '`' && j > i + 1 {
+                codes.push(chars[i + 1..j].iter().collect());
+                s.push_str(&format!("\u{E000}{}\u{E001}", codes.len() - 1));
+                i = j + 1;
+                continue;
+            }
+        } else if c == '[' {
+            if let Some((text, url, next)) = md_parse_link(&chars, i) {
+                if md_link_url_ok(&url) {
+                    links.push(format!("<a href=\"{}\">{}</a>", url, md_emphasis(&text)));
+                    s.push_str(&format!("\u{E000}L{}\u{E001}", links.len() - 1));
+                    i = next;
+                    continue;
+                }
+            }
+        }
+        s.push(c);
+        i += 1;
+    }
+    let mut s = md_emphasis(&s);
+    for (n, code) in codes.iter().enumerate() {
+        s = s.replace(&format!("\u{E000}{n}\u{E001}"), &format!("<code>{code}</code>"));
+    }
+    for (n, html) in links.iter().enumerate() {
+        s = s.replace(&format!("\u{E000}L{n}\u{E001}"), html);
+    }
+    s
+}
+
+fn md_parse_link(chars: &[char], start: usize) -> Option<(String, String, usize)> {
+    let mut j = start + 1;
+    while j < chars.len() && chars[j] != ']' && chars[j] != '\n' {
+        j += 1;
+    }
+    if j >= chars.len() || chars[j] != ']' || j == start + 1 {
+        return None;
+    }
+    if j + 1 >= chars.len() || chars[j + 1] != '(' {
+        return None;
+    }
+    let mut k = j + 2;
+    while k < chars.len() && chars[k] != ')' && chars[k] != '\n' {
+        k += 1;
+    }
+    if k >= chars.len() || chars[k] != ')' {
+        return None;
+    }
+    let text: String = chars[start + 1..j].iter().collect();
+    let url: String = chars[j + 2..k].iter().collect::<String>().trim().to_string();
+    if url.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    Some((text, url, k + 1))
+}
+
+fn md_link_url_ok(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || url.starts_with('/')
+        || url.starts_with('#')
+}
+
+fn md_emphasis(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let pair: Option<(&str, &str)> =
+            if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
+                Some(("**", "strong"))
+            } else if chars[i] == '~' && i + 1 < chars.len() && chars[i + 1] == '~' {
+                Some(("~~", "del"))
+            } else {
+                None
+            };
+        if let Some((marker, tag)) = pair {
+            let mlen = marker.len();
+            if let Some(j) = md_find_pair(&chars, i + mlen, marker) {
+                let inner: String = chars[i + mlen..j].iter().collect();
+                if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
+                    out.push_str(&format!("<{tag}>{}</{tag}>", md_emphasis(&inner)));
+                    i = j + mlen;
+                    continue;
+                }
+            }
+        } else if chars[i] == '*' {
+            if let Some(j) = md_find_italic_close(&chars, i + 1) {
+                let inner: String = chars[i + 1..j].iter().collect();
+                if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
+                    out.push_str(&format!("<em>{}</em>", md_emphasis(&inner)));
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn md_find_pair(chars: &[char], from: usize, marker: &str) -> Option<usize> {
+    let m: Vec<char> = marker.chars().collect();
+    let mut i = from;
+    while i + m.len() <= chars.len() {
+        if chars[i..i + m.len()] == m[..] {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn md_find_italic_close(chars: &[char], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i < chars.len() {
+        if chars[i] == '\n' {
+            return None;
+        }
+        if chars[i] == '*' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 pub const CSS: &str = r##"
 /* agent-factory — night-shift dispatch theme.
    Tokens first, then base, chrome, board, chat, data, overlays.
@@ -156,6 +477,16 @@ dialog::backdrop{background:rgba(4,6,10,.72)}
 .bb-you{border-color:#6B4E1E;background:var(--accent-tint);align-self:flex-end;width:fit-content;max-width:90%}
 .bb-who{font-family:var(--font-mono);font-size:.78rem;font-weight:600;color:var(--dim);margin:0 0 .3rem}
 .bb p{margin:.25rem 0}
+.bb ul,.bb ol{margin:.35rem 0;padding-left:1.35rem}
+.bb li{margin:.1rem 0}
+.bb pre{background:var(--bg-deep);border:1px solid var(--line);border-radius:6px;padding:.55rem .75rem;overflow-x:auto;margin:.45rem 0}
+.bb code{font-family:var(--font-mono);font-size:.85em;background:var(--panel-2);border:1px solid var(--line);border-radius:4px;padding:.08em .35em}
+.bb pre code{background:none;border:none;padding:0;font-size:.85rem}
+.bb blockquote{border-left:3px solid var(--line-strong);margin:.45rem 0;padding:.05rem 0 .05rem .8rem;color:var(--dim)}
+.bb blockquote p{margin:.2rem 0}
+.bb h3,.bb h4,.bb h5,.bb h6{font-size:1.02rem;line-height:1.3;margin:.55rem 0 .3rem;border-bottom:none;padding-bottom:0}
+.bb hr{border:none;border-top:1px solid var(--line);margin:.6rem 0}
+.bb a{color:var(--link)}
 a.btn-primary{display:inline-flex;align-items:center;background:var(--accent);border:1px solid var(--accent);color:var(--accent-ink);text-decoration:none;font-weight:650;min-height:2.5rem;padding:.5rem 1rem;border-radius:6px}
 a.btn-primary:hover{background:#F0B45C;color:var(--accent-ink)}
 dialog h2{margin-top:0}
@@ -856,7 +1187,7 @@ fn pm_log_bubbles(data: &PmChatData) -> String {
                                 break;
                             }
                         }
-                        let paras: String = group.iter().map(|g| format!("<p>{}</p>", esc(&g.text))).collect();
+                        let paras: String = group.iter().map(|g| md(&g.text)).collect();
                         let when = group.last().unwrap().timestamp.format("%Y-%m-%d %H:%M UTC").to_string();
                         s.push_str(&format!(
                             r##"<div class="bb bb-pm"><p class="bb-who">PM</p>{paras}<p class="meta">{when}</p></div>"##,
@@ -888,10 +1219,10 @@ fn pm_log_bubbles(data: &PmChatData) -> String {
                         ));
                     }
                     s.push_str(&format!(
-                        r##"<div class="{cls}"><p class="bb-who">{author}</p><p>{text}</p>{extra}<p class="meta">{when}</p></div>"##,
+                        r##"<div class="{cls}"><p class="bb-who">{author}</p>{text}{extra}<p class="meta">{when}</p></div>"##,
                         cls = cls,
                         author = esc(&m.author),
-                        text = esc(&m.text),
+                        text = md(&m.text),
                         extra = extra,
                         when = esc(&when)
                     ));
@@ -1741,7 +2072,7 @@ pub fn agent_page(
     // Loaded-skills list + editor (checkboxes over the catalog).
     let mut skills_html = String::new();
     if agent.skills.is_empty() {
-        skills_html.push_str("<p class=\"meta\">No skills loaded. The PM loads role-default skills when a team is created — tick skills below to load some.</p>");
+        skills_html.push_str("<p class=\"meta\">No skills loaded. The PM loads stack-aware default skills when a team is created — tick skills below to load some.</p>");
     } else {
         skills_html.push_str("<ul>");
         for n in &agent.skills {

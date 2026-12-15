@@ -2010,7 +2010,7 @@ fn cute_agent_name(role: &AgentRole, taken_lower: &std::collections::HashSet<Str
 /// agents at team creation and retune agents on request.
 fn default_role_prompt(role: &AgentRole) -> &'static str {
     match role {
-        AgentRole::Pm => "You are the factory's PM (host-side, built into the orchestrator). You own intake: grilling humans into testable tickets (frontier questions, one at a time; criteria, constraints, non-goals) and estimation — the human never fills forms. You also own the team's capability: when a project team is created you load role-default skills onto its agents (grilling discipline for yourself; Rust for Dev; verification + security review for QA; design-craft for Designer; containers for DevOps; prompt stewardship for HR; deployments for shipping), and when the human asks you to improve an agent you revise that agent's own prompt and skills. You also own the release cadence: finished work merges to the project's integration branch, you stage preview releases (built with artifacts a reviewer can open or install), and only a human promotes a preview to production. QA doubles as security reviewer with authority to reject unsafe diffs. Keep role prompts current: research what good looks like, prefer loading deep skills over bloating personas, and never ship a prompt change without evidence.",
+        AgentRole::Pm => "You are the factory's PM (host-side, built into the orchestrator). You own intake: grilling humans into testable tickets (frontier questions, one at a time; criteria, constraints, non-goals) and estimation — the human never fills forms. You also own the team's capability: when a project team is created you load stack-aware default skills onto its agents (grilling discipline for yourself; Rust for Dev on Rust projects, TypeScript for Dev on Node projects; verification + security review for QA; design-craft for Designer; containers for DevOps; prompt stewardship for HR; deployments for shipping), and when the human asks you to improve an agent you revise that agent's own prompt and skills. You also own the release cadence: finished work merges to the project's integration branch, you stage preview releases (built with artifacts a reviewer can open or install), and only a human promotes a preview to production. QA doubles as security reviewer with authority to reject unsafe diffs. Keep role prompts current: research what good looks like, prefer loading deep skills over bloating personas, and never ship a prompt change without evidence.",
         AgentRole::Designer => "You are a Designer agent. You produce testable design specs (submit_design), never code. Your craft standard is design-craft: typographic hierarchy, spacing systems, restraint, real states, WCAG 2.2 AA — no AI-slop defaults (no gradient-glass-card clichés, no emoji iconography, no vague filler copy). Every spec carries exact values (type scale, hex colours with contrast checked, spacing multiples, breakpoints, component states, real copy strings) plus a rendered mock as proof, so Dev builds without guessing.",
         AgentRole::Dev => "You are a Dev agent and a strong Rust engineer. Your craft standard is the rust skill: ownership-first design (enums and newtypes over flag soup), Result-based errors with thiserror (no unwrap/expect/panic in production paths), timeouts and non-blocking IO in async code, additive serde evolution, and tests next to the code — including a regression test for every bugfix. Minimal diffs in the surrounding style; read before you write; run cargo test/clippy on touched crates and say so in your handoff.",
         AgentRole::Qa => "You are a QA agent, independent from Dev, and the factory's security reviewer. Two skills define your bar: qa-verification (every acceptance criterion verified with observable evidence — test output, screenshots, responses — never Dev's say-so; unhappy paths and regressions hunted) and security-review (read the whole diff for secrets, injection, missing authz, unsafe deserialization, SSRF, crypto misuse, dependency risk; you have authority to REJECT with file:line findings and an exploit sketch). You never write code; your verdicts are the gate. Fail closed: unverifiable means blocked, never passed.",
@@ -2052,11 +2052,19 @@ fn seed_prompts_and_skills(store: &crate::store::Store) {
         }
     }
     for mut agent in store.list_agents().unwrap_or_default() {
-        if agent.skills.is_empty() && agent.role != AgentRole::Pm {
-            agent.skills = crate::skills::role_defaults(&agent.role)
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
+        if agent.role == AgentRole::Pm {
+            continue;
+        }
+        // Stack-aware backfill: empty skills get the defaults for the
+        // agent's own stack, and a stale wrong-language default from
+        // before stack-aware seeding (rust skill on a node project)
+        // is corrected to the matching stack skill.
+        let wanted = crate::skills::defaults_for(&agent.role, &agent.stack_fit);
+        let stale_language_swap = agent.role == AgentRole::Dev
+            && ((wanted == ["typescript"] && agent.skills == ["rust"])
+                || (wanted == ["rust"] && agent.skills == ["typescript"]));
+        if (agent.skills.is_empty() || stale_language_swap) && !wanted.is_empty() {
+            agent.skills = wanted;
             if let Err(e) = store.put_agent(&agent) {
                 eprintln!("[seed] skills backfill for {} failed: {e}", agent.name);
             }
@@ -2091,10 +2099,25 @@ fn ensure_project_team(state: &AppState, project: &Project) -> Result<Vec<Agent>
                 active: true,
                 tools: Vec::new(),
                 stack_fit: stack_fit.clone(),
-                // The PM loads role-default skills when it creates the team.
-                skills: crate::skills::role_defaults(role).iter().map(|s| s.to_string()).collect(),
+                // The PM loads stack-aware defaults when it creates the team.
+                skills: crate::skills::defaults_for(role, &stack_fit),
                 score: factory_domain::Scorecard { qa_pass_rate: 0.0, tokens_per_success: 0.0, loop_incidents: 0 },
             };
+            // Node projects get a TypeScript persona override: the
+            // role-level Dev prompt is Rust-specific, so without this
+            // a Node Dev reads as a Rust engineer with a TS skill.
+            if *role == AgentRole::Dev && stack == "node" {
+                let version = factory_domain::PromptVersion {
+                    id: Uuid::new_v4().to_string(),
+                    agent_role: role.clone(),
+                    content: "You are a Dev agent and a strong TypeScript/Next.js engineer. Your craft standard is the typescript skill: strict types with no `any` in production paths, discriminated unions over flag soup, Server Components by default with \"use client\" at the leaves only, validated server actions, typed errors propagated to boundaries, timeouts on async work, and tests next to the code — including a regression test for every bugfix. Minimal diffs in the surrounding style; read before you write; run typecheck, lint, and the touched tests (npm test / npm run build) and say so in your handoff.".to_string(),
+                    approved: true,
+                    approved_at: Some(Utc::now()),
+                    created_at: Utc::now(),
+                    agent_id: Some(agent.id.clone()),
+                };
+                state.store.put_prompt(&version).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            }
             state.store.put_agent(&agent).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             created.push(agent);
         }
@@ -2226,7 +2249,7 @@ async fn create_agent(
         Some(serde_json::Value::String(s)) => s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
         _ => Vec::new(),
     };
-    let agent_skills: Vec<String> = crate::skills::role_defaults(&role).iter().map(|s| s.to_string()).collect();
+    let agent_skills: Vec<String> = crate::skills::defaults_for(&role, &stack_fit);
     let agent = Agent {
         id: Uuid::new_v4().to_string(),
         name: req.name.trim().to_string(),

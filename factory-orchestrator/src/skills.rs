@@ -26,6 +26,10 @@ const SKILL_FILES: &[(&str, &str)] = &[
     ("grilling", include_str!("../skills/grilling/SKILL.md")),
     ("rust", include_str!("../skills/rust/SKILL.md")),
     (
+        "typescript",
+        include_str!("../skills/typescript/SKILL.md"),
+    ),
+    (
         "security-review",
         include_str!("../skills/security-review/SKILL.md"),
     ),
@@ -99,7 +103,8 @@ pub fn by_name(name: &str) -> Option<Skill> {
         .map(|(hint, text)| parse_skill(hint, text))
 }
 
-/// Skills the PM loads onto a freshly created agent of this role.
+/// Skills the PM loads onto a freshly created agent of this role when the
+/// project's stack is unknown (legacy fallback; prefer `defaults_for`).
 pub fn role_defaults(role: &AgentRole) -> &'static [&'static str] {
     match role {
         AgentRole::Pm => &["grilling"],
@@ -109,6 +114,28 @@ pub fn role_defaults(role: &AgentRole) -> &'static [&'static str] {
         AgentRole::DevOps => &["containers-devops", "deployments"],
         AgentRole::Hr => &["prompt-stewardship"],
     }
+}
+
+/// Stack-aware role defaults: the PM loads the skill that matches the
+/// project's stack, not a hardcoded language. Dev is the only
+/// stack-dependent role today — Rust projects get `rust`, Node projects
+/// get `typescript`, anything else gets no language skill yet (better
+/// than the wrong one). Other roles are stack-independent.
+pub fn defaults_for(role: &AgentRole, stack_fit: &[String]) -> Vec<String> {
+    if *role == AgentRole::Dev {
+        if stack_fit.iter().any(|s| s == "rust") {
+            return vec!["rust".to_string()];
+        }
+        if stack_fit.iter().any(|s| s == "node") {
+            return vec!["typescript".to_string()];
+        }
+        if !stack_fit.is_empty() {
+            return Vec::new();
+        }
+        // Unknown stack (base image / not set): fall through to the
+        // legacy default so pre-stack projects keep working.
+    }
+    role_defaults(role).iter().map(|s| s.to_string()).collect()
 }
 
 /// Render the loaded skills for injection into a run's system context:
@@ -165,6 +192,21 @@ mod tests {
                 assert!(by_name(name).is_some(), "role {:?} default skill {name} missing", role);
             }
         }
+    }
+
+    #[test]
+    fn defaults_for_is_stack_aware() {
+        // Node projects get TypeScript, Rust projects keep Rust — the
+        // bug this fixes is Node Devs seeded with the rust skill.
+        assert_eq!(defaults_for(&AgentRole::Dev, &["node".to_string()]), vec!["typescript".to_string()]);
+        assert_eq!(defaults_for(&AgentRole::Dev, &["rust".to_string()]), vec!["rust".to_string()]);
+        assert!(defaults_for(&AgentRole::Dev, &["python".into()]).is_empty(), "no wrong-language skill for unsupported stacks");
+        assert_eq!(defaults_for(&AgentRole::Dev, &[]), vec!["rust".to_string()], "unknown stack keeps legacy default");
+        assert_eq!(
+            defaults_for(&AgentRole::Qa, &["node".into()]),
+            vec!["qa-verification".to_string(), "security-review".to_string()],
+            "non-Dev roles stay stack-independent"
+        );
     }
 
     #[test]
